@@ -24,7 +24,7 @@ Azure, AWS, and GCP. Load only what the task needs.
   cloud infrastructure.
 - Verify auth via cloud CLIs, not by reading credential files.
 
-> **Credential safety:** Claude Code installs ship a PreToolUse hook that blocks reads of credential/state files (`.databrickscfg`, `*.tfstate`, cloud creds). Other agents have no equivalent hook — run them in a gated approval/sandbox mode so tool calls that touch those files require confirmation.
+> **Credential safety:** the skills never read credential/state files (`.databrickscfg`, `*.tfstate`, cloud creds) and verify auth via cloud CLIs instead. Run your agent in a gated approval/sandbox mode so tool calls that touch those files require confirmation.
 
 ## Skill imports
 

@@ -66,7 +66,7 @@ AGENTS: dict[str, dict] = {
         "label": "Claude Code",
         "skills_dir": ".claude/skills",
         "global_skills_dir": ".claude/skills",  # under Path.home()
-        "pointer": "claude",  # settings.json + hook + plugin.json
+        "pointer": "claude",  # settings.json + plugin.json
     },
     "codex": {
         "label": "OpenAI Codex",
@@ -115,10 +115,10 @@ AGENTS: dict[str, dict] = {
 }
 
 NON_CLAUDE_CRED_NOTE = (
-    "> **Credential safety:** Claude Code installs ship a PreToolUse hook that blocks "
-    "reads of credential/state files (`.databrickscfg`, `*.tfstate`, cloud creds). "
-    "Other agents have no equivalent hook — run them in a gated approval/sandbox mode "
-    "so tool calls that touch those files require confirmation."
+    "> **Credential safety:** the skills never read credential/state files "
+    "(`.databrickscfg`, `*.tfstate`, cloud creds) and verify auth via cloud CLIs instead. "
+    "Run your agent in a gated approval/sandbox mode so tool calls that touch those "
+    "files require confirmation."
 )
 
 
@@ -299,7 +299,7 @@ it. Cloud-specific companion files are referenced from within each `SKILL.md`.
 {listing}
 
 Review every `terraform plan` before approving. Verify auth via cloud CLIs, not by
-reading credential files. No PreToolUse hook runs under Cursor — use a gated approval
+reading credential files. Use a gated approval
 mode for tool calls that touch credential/state files.
 """
 
@@ -316,8 +316,7 @@ that skill's `SKILL.md` (under `{skill_path_prefix}/`) and follow it.
 {listing}
 
 Review every `terraform plan` before approving — this provisions real, billable cloud
-infrastructure. Verify auth via cloud CLIs, not by reading credential files. No
-PreToolUse hook runs under Copilot — use a gated approval mode for tool calls that
+infrastructure. Verify auth via cloud CLIs, not by reading credential files. Use a gated approval mode for tool calls that
 touch credential/state files.
 """
 
@@ -338,7 +337,7 @@ it. Cloud-specific companion files are referenced from within each `SKILL.md`.
 {listing}
 
 Review every `terraform plan` before approving. Verify auth via cloud CLIs, not by
-reading credential files. No PreToolUse hook runs under Windsurf — use a gated
+reading credential files. Use a gated
 approval mode for tool calls that touch credential/state files.
 """
 
@@ -540,18 +539,12 @@ def _install_claude(skills: list[Skill], target: Path, is_global: bool) -> list[
     dest = target / (".claude/skills")
     copy_skill_tree(skills, dest)
     written.append(str(dest))
-    # settings.json + hook + plugin.json only for a project install (global is per-user
-    # skills dir and does not carry project hooks).
+    # settings.json + plugin.json only for a project install (global is the per-user
+    # skills dir).
     if not is_global:
         claude_dir = target / ".claude"
-        hooks_dir = target / "hooks"
-        hooks_dir.mkdir(parents=True, exist_ok=True)
         claude_dir.mkdir(parents=True, exist_ok=True)
-        src_hook = REPO_ROOT / "hooks" / "block-cred-reads.py"
         src_settings = REPO_ROOT / ".claude" / "settings.json"
-        if src_hook.is_file():
-            shutil.copy2(src_hook, hooks_dir / "block-cred-reads.py")
-            written.append(str(hooks_dir / "block-cred-reads.py"))
         if src_settings.is_file():
             shutil.copy2(src_settings, claude_dir / "settings.json")
             written.append(str(claude_dir / "settings.json"))
@@ -632,9 +625,9 @@ def do_install(agent_keys: list[str], scope: str, into: Path | None) -> int:
             rel = _relpath(Path(w), target)
             print(f"    + {rel}")
     print("\nDone. Open the target folder in your agent and go.")
-    if any(k != "claude" for k in agent_keys):
-        print("\nNote: non-Claude agents have no credential-blocking hook — run them in a "
-              "gated approval/sandbox mode.")
+    if agent_keys:
+        print("\nNote: run your agent in a gated approval/sandbox mode for tool calls that touch "
+              "credential/state files.")
     return 0
 
 

@@ -53,7 +53,7 @@ This kit is a thin layer. It's worth being precise about what it is, because tha
 
 **Shipped by this repo (covered by the license):**
 - The skill files (`.claude/skills/**`) — the instructions that drive the agent.
-- One PreToolUse hook (`hooks/block-cred-reads.py`, wired via `hooks/hooks.json` for plugin installs) and three pre-flight scripts (`.claude/skills/platform-provisioning/scripts/precheck-*.sh`).
+- Three pre-flight scripts (`.claude/skills/platform-provisioning/scripts/precheck-*.sh`).
 
 **Brought by the user (not shipped here, each under its own terms):**
 - **A coding agent** — Claude Code, OpenAI Codex, Cursor, GitHub Copilot, Gemini CLI, Windsurf, OpenCode, or Kiro — that reads the skills and executes commands (their respective vendors).
@@ -139,10 +139,9 @@ The skill content is identical for every agent; only the packaging differs.
 | OpenCode | `.agents/skills/` | `AGENTS.md` |
 | Kiro | `.kiro/skills/` | native (Agent Skills) |
 
-> **Credential safety on non-Claude agents:** the Claude Code install ships a PreToolUse
-> hook that blocks reads of credential/state files. Other agents have no equivalent hook —
-> run them in a **gated approval/sandbox mode** so tool calls that touch those files require
-> confirmation.
+> **Credential safety:** the skills verify auth via cloud CLIs and never read credential/state
+> files. Run any agent in a **gated approval/sandbox mode** so tool calls that touch those files
+> require confirmation.
 
 <details>
 <summary>Already cloned the repo, or want to run the installer directly?</summary>
