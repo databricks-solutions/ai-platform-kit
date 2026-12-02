@@ -39,6 +39,208 @@ abfss://stg@st<prefix>catalogstg.dfs.core.windows.net/
 abfss://prod@st<prefix>catalogprod.dfs.core.windows.net/
 ```
 
+### Storage network hardening and CMK
+
+Read this whenever the customer asked for no public network access, private storage, or customer-managed keys. These settings are MANDATORY in the same deployment (see the rule in `SKILL.md` under Opinionated Defaults). List every one of them in the approval-gate change set. Do not ship a public storage account and plan to "harden later".
+
+**1. Disable public access and shared keys on the account**
+
+```hcl
+resource "azurerm_storage_account" "catalog_dev" {
+  name                     = "st${var.prefix}catalogdev"   # 3-24 chars, lowercase alphanumeric only
+  resource_group_name      = var.resource_group_name
+  location                 = var.location
+  account_tier             = "Standard"
+  account_replication_type = "LRS"                          # GRS for prod, per above
+  account_kind            = "StorageV2"
+  is_hns_enabled           = true
+
+  public_network_access_enabled   = false    # no public endpoint at all (preferred)
+  allow_nested_items_to_be_public = false    # no anonymous container/blob access
+  shared_access_key_enabled       = false    # Entra ID only; UC uses the access connector MI
+  default_to_oauth_authentication = true
+  min_tls_version                 = "TLS1_2"
+
+  identity {
+    type = "SystemAssigned"                  # needed for the CMK grant in step 4
+  }
+}
+```
+
+- `public_network_access_enabled = false` is the default target. When partial access is needed (for example, an operator IP or a trusted subnet), keep it `true` and restrict with network rules instead:
+  ```hcl
+  resource "azurerm_storage_account_network_rules" "catalog_dev" {
+    storage_account_id = azurerm_storage_account.catalog_dev.id
+    default_action     = "Deny"
+    bypass             = ["AzureServices"]
+    ip_rules           = []
+    virtual_network_subnet_ids = []
+    private_link_access {
+      endpoint_resource_id = azurerm_databricks_access_connector.unity_catalog.id
+    }
+  }
+  ```
+  - `private_link_access` with the access connector ID lets UC reach the account through the trusted resource path. It is a resource-instance rule, not a subnet rule.
+  - Use exactly ONE of inline `network_rules {}` on `azurerm_storage_account` OR the separate `azurerm_storage_account_network_rules` resource. The provider docs say the two cannot be used together, and mixing them causes spurious diffs. Only one `azurerm_storage_account_network_rules` per account.
+  - Deleting `azurerm_storage_account_network_rules` resets the account to its creation defaults, which can reopen public access. Do not delete it casually.
+- `allow_nested_items_to_be_public = false` blocks anonymous access at the account level, on top of `container_access_type = "private"`.
+- `shared_access_key_enabled = false` removes account keys and SAS-by-key. Only set it if nothing in the customer's estate depends on keys. Terraform's container creation then needs Entra ID auth, so set `storage_use_azuread = true` in the `azurerm` provider `features`/config block (verify the current provider argument before applying).
+
+**2. Private endpoints for BOTH `dfs` and `blob`**
+
+ABFS traffic uses `dfs`. Create a private endpoint for BOTH subresources as the baseline, because the `blob` endpoint is also hit by some storage operations and a `dfs`-only setup leaves those resolving to the public endpoint. Confirm the exact subresource set with a test read from a workspace host after applying.
+
+```hcl
+locals {
+  storage_pe_subresources = toset(["dfs", "blob"])
+}
+
+resource "azurerm_private_dns_zone" "storage" {
+  for_each            = local.storage_pe_subresources
+  name                = "privatelink.${each.key}.core.windows.net"
+  resource_group_name = var.dns_resource_group_name
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "storage" {
+  for_each              = local.storage_pe_subresources
+  name                  = "${var.prefix}-${each.key}-link"
+  resource_group_name   = var.dns_resource_group_name
+  private_dns_zone_name = azurerm_private_dns_zone.storage[each.key].name
+  virtual_network_id    = var.workspace_vnet_id
+}
+
+resource "azurerm_private_endpoint" "catalog_dev" {
+  for_each            = local.storage_pe_subresources
+  name                = "${var.prefix}-catalog-dev-${each.key}-pe"
+  resource_group_name = var.resource_group_name
+  location            = var.location
+  subnet_id           = var.private_endpoint_subnet_id
+
+  private_service_connection {
+    name                           = "${var.prefix}-catalog-dev-${each.key}"
+    private_connection_resource_id = azurerm_storage_account.catalog_dev.id
+    subresource_names              = [each.key]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "storage-${each.key}"
+    private_dns_zone_ids = [azurerm_private_dns_zone.storage[each.key].id]
+  }
+}
+```
+
+- Hub-spoke: reuse the shared `privatelink.dfs.core.windows.net` and `privatelink.blob.core.windows.net` zones. Do not create a second zone with the same name in the same DNS scope. Each spoke VNet needs its own zone-link.
+- Keep the PE subnet with `private_endpoint_network_policies = "Disabled"` and do not list it in the storage `virtual_network_subnet_ids` (see the PE-only subnet gotcha in `platform-provisioning/AZURE.md`).
+
+**3. How Databricks still reaches the storage**
+
+| Consumer | Path | What to configure |
+|----------|------|-------------------|
+| UC (metastore root, external locations) | Access connector managed identity | Storage roles from the table above, plus `private_link_access` for the connector (step 1). Storage credential and external location unchanged. |
+| Classic compute (clusters, SQL on classic) | Workspace VNet, through the `dfs` and `blob` private endpoints | Zone links for both privatelink zones on the workspace VNet, so cluster DNS resolves storage to the PE IPs. |
+| Serverless (SQL warehouses, serverless jobs and notebooks) | NCC private endpoint rules | Follow `private-networking/AZURE.md` (NCC pattern). Do not duplicate that flow here. Without an NCC rule, serverless fails against the locked-down account (see the storage error row in `deployment-verification/SKILL.md`). |
+
+**4. CMK for the storage account (when agreed)**
+
+Key Vault first. Use purge protection, and access policies rather than RBAC if the workspace DBFS CMK in `platform-provisioning/AZURE.md` also uses them.
+
+```hcl
+resource "azurerm_key_vault" "cmk" {
+  name                       = "kv-${var.prefix}-cmk"          # 3-24 chars
+  location                   = var.location
+  resource_group_name        = var.resource_group_name
+  tenant_id                  = var.tenant_id
+  sku_name                   = "premium"
+  purge_protection_enabled   = true                            # required for CMK; cannot be undone
+  soft_delete_retention_days = 90
+  enable_rbac_authorization  = false
+}
+
+resource "azurerm_key_vault_access_policy" "deployer" {
+  key_vault_id    = azurerm_key_vault.cmk.id
+  tenant_id       = var.tenant_id
+  object_id       = var.deployer_object_id
+  key_permissions = ["Get", "Create", "Delete", "Purge", "Recover", "WrapKey", "UnwrapKey"]
+}
+
+resource "azurerm_key_vault_key" "storage" {
+  name         = "${var.prefix}-storage-cmk"
+  key_vault_id = azurerm_key_vault.cmk.id
+  key_type     = "RSA"
+  key_size     = 2048
+  key_opts     = ["wrapKey", "unwrapKey"]
+  depends_on   = [azurerm_key_vault_access_policy.deployer]
+}
+
+resource "azurerm_key_vault_access_policy" "storage_cmk" {
+  key_vault_id    = azurerm_key_vault.cmk.id
+  tenant_id       = azurerm_storage_account.catalog_dev.identity[0].tenant_id
+  object_id       = azurerm_storage_account.catalog_dev.identity[0].principal_id
+  key_permissions = ["Get", "WrapKey", "UnwrapKey"]
+}
+
+resource "azurerm_storage_account_customer_managed_key" "catalog_dev" {
+  storage_account_id = azurerm_storage_account.catalog_dev.id
+  key_vault_id       = azurerm_key_vault.cmk.id
+  key_name           = azurerm_key_vault_key.storage.name
+  depends_on         = [azurerm_key_vault_access_policy.storage_cmk]
+}
+```
+
+- Use the separate `azurerm_storage_account_customer_managed_key` resource with the SystemAssigned identity above. The inline `customer_managed_key {}` block on `azurerm_storage_account` requires `user_assigned_identity_id` (a UserAssigned identity), so pick one approach, not both. If you use the inline block, add `lifecycle { ignore_changes = [customer_managed_key] }` only when the key is managed elsewhere.
+- Omit `key_version` to get automatic rotation.
+- If the Key Vault uses `network_acls.default_action = "Deny"`, the deployer's apply fails with `ForbiddenByFirewall`. Follow the Key Vault gotcha in `platform-provisioning/AZURE.md`.
+
+**5. DBFS root CMK (workspace)**
+
+This is the workspace root storage, not the UC storage account above. It needs `customer_managed_key_enabled = true` on the workspace and the workspace's `storage_account_identity` granted on the Key Vault.
+
+```hcl
+resource "azurerm_databricks_workspace" "this" {
+  # ...existing arguments...
+  customer_managed_key_enabled = true
+}
+
+resource "azurerm_key_vault_access_policy" "dbfs" {
+  key_vault_id    = azurerm_key_vault.cmk.id
+  tenant_id       = azurerm_databricks_workspace.this.storage_account_identity[0].tenant_id
+  object_id       = azurerm_databricks_workspace.this.storage_account_identity[0].principal_id
+  key_permissions = ["Get", "WrapKey", "UnwrapKey"]
+}
+
+resource "azurerm_key_vault_key" "dbfs" {                 # same shape as the storage key above
+  name         = "${var.prefix}-dbfs-cmk"
+  key_vault_id = azurerm_key_vault.cmk.id
+  key_type     = "RSA"
+  key_size     = 2048
+  key_opts     = ["wrapKey", "unwrapKey"]
+  depends_on   = [azurerm_key_vault_access_policy.deployer]
+}
+
+resource "azurerm_databricks_workspace_root_dbfs_customer_managed_key" "this" {
+  workspace_id     = azurerm_databricks_workspace.this.id
+  key_vault_key_id = azurerm_key_vault_key.dbfs.id
+  depends_on       = [azurerm_key_vault_access_policy.dbfs]
+}
+```
+
+- `key_vault_id` on this resource is only needed when the Key Vault is in a different subscription from the workspace.
+- Apply order matters: the workspace is created first (that is where `storage_account_identity` comes from), then the access policy, then the DBFS key resource. If the identity is not yet populated on the first pass, use a second apply.
+
+**6. Ordering gotchas (read before applying)**
+
+- **Public access off + Terraform outside the VNet = lost data-plane access.** `azurerm_storage_container` and the storage data plane are blocked for any machine not on an allowed network. The failure shows as a 403 "not authorized" or "Client address not authorized" on container create. Safe ordering:
+  1. Apply the account, containers (`azurerm_storage_container` with `storage_account_id`), role assignments, and external locations/grants while public access is still on.
+  2. Verify the private endpoints and DNS resolve from a workspace-VNet host.
+  3. Flip `public_network_access_enabled = false` (or set `default_action = "Deny"`) in a separate apply.
+  Alternative: run Terraform from a runner inside the network (self-hosted agent or jump host). Do not "fix" a 403 by re-enabling public access without asking the customer.
+- **Never mix inline and separate network rules** on the same account (see step 1).
+- **Private DNS zones are per name, not per account.** Creating a second `privatelink.dfs.core.windows.net` zone in the same scope breaks resolution for the first.
+- **CMK grant must exist before the key is assigned.** Keep the `depends_on` on the access policy, or the assignment fails with a key-unwrap error.
+- **Purge protection is permanent.** Once enabled on the Key Vault, it cannot be turned off. Confirm the naming and region before apply.
+- **Changing key or disabling public access on an existing account** can break live UC external locations. Confirm the change set with the customer first.
+
 ## Required Role Assignments
 
 The access connector MI needs these roles on EACH storage account:

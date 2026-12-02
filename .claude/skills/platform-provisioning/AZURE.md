@@ -157,7 +157,7 @@ resource "azurerm_key_vault_access_policy" "managed_disk" {
 }
 ```
 
-Without this, classic clusters fail with "Azure key vault key is not found to unwrap the encryption key." Serverless is unaffected. Use access policies (not RBAC) on the Key Vault — do NOT set `enable_rbac_authorization = true` if using access policies for the DES identity. Do the same for `storage_account_identity` if using DBFS CMK.
+Without this, classic clusters fail with "Azure key vault key is not found to unwrap the encryption key." Serverless is unaffected. Use access policies (not RBAC) on the Key Vault — do NOT set `enable_rbac_authorization = true` if using access policies for the DES identity. Do the same for `storage_account_identity` if using DBFS CMK. The full DBFS root CMK resource set (`customer_managed_key_enabled`, the access policy, and `azurerm_databricks_workspace_root_dbfs_customer_managed_key`) and the storage-account CMK pattern are in `unity-catalog-setup/AZURE.md`, under "Storage network hardening and CMK".
 
 ### Catalog isolation_mode cannot be set during creation
 
