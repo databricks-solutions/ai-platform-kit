@@ -66,16 +66,13 @@ Setting up UC on GCP generates TWO different Databricks-managed service accounts
 
 They are SEPARATE identities with separate emails. You must grant bucket IAM to the right one. See [`../unity-catalog-setup/GCP.md`](../unity-catalog-setup/GCP.md) for the full pattern.
 
-## Metastore-assignment race condition
+## New workspaces auto-bind to the default regional metastore
 
-When you create both a new metastore and immediately assign it to a workspace in the same apply, you can race against any orphan metastore that exists in the region. The orphan auto-binds first, then your assignment lands on top, and UC objects can end up routed against the orphan. Symptom: catalog data lands in the right bucket but `metastore_id` references the wrong UUID.
+Not a rare race: on GCP a new workspace is bound **at creation** to the account's metastore in that region (often an auto-provisioned default). If you then assign a different metastore, the workspace-side view lags by 1–3 minutes, and workspace-level UC resources created in that window fail (`Storage Credential … does not exist`, `metastore_id must be … equal to the metastore id assigned to the workspace`).
 
-Detection:
-```bash
-databricks account metastores list --json | jq '.metastores[] | select(.region=="<region>") | {metastore_id, name, storage_root, created_at}'
-```
-
-If there's a metastore in the target region with `storage_root: null` or no recognizable owner, treat it as orphan. Either reassign via `metastore_assignment` PATCH, or `terraform state rm` the assignment + re-apply to force-rebind.
+- Which metastore to use (attach to the existing one by default, dedicated only when justified) → `../unity-catalog-setup/SKILL.md` → *Metastore decision*.
+- The pure-Terraform gate (`time_sleep` + `data "databricks_current_metastore"` postcondition, with every workspace-level UC resource depending on it) → `../unity-catalog-setup/GCP.md`.
+- Never reassign with `databricks account metastore-assignments update`; never `-target` the assignment. Re-apply.
 
 ## GCS label-value character restrictions
 

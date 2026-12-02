@@ -16,7 +16,8 @@ Cloud-specific guidance for provisioning Databricks workspaces on GCP. This file
 - **Workspace Creator SA needs 5 project roles:** editor + serviceAccountAdmin + projectIamAdmin + iam.roleAdmin + compute.networkAdmin. Plus `account_admin` on the Databricks account (register the SA email as an account user via SCIM, not as a service principal).
 - **GCE-based compute (not GKE).** Classic compute runs as Google Compute Engine VMs in the customer project. BYOVPC needs only a primary subnet range (2 IPs per node; /29 to /9) — **no pod/service secondary ranges**. The provider marks `pod_ip_range_name`, `service_ip_range_name`, and `gke_config` as deprecated and no longer supported; omit them. Private Google Access MUST be enabled.
 - **PSC is GA** (since November 2025) — front-end and back-end, self-service. See [`../private-networking/GCP.md`](../private-networking/GCP.md). PSC must be set at workspace creation; cannot be retrofitted.
-- **HYBRID vs SERVERLESS compute_mode is explicit.** SERVERLESS workspaces have no worker environments and cannot run classic clusters — pass `compute_mode = "HYBRID"` explicitly if customer needs classic.
+- **HYBRID vs SERVERLESS compute_mode.** SERVERLESS workspaces have no worker environments and cannot run classic clusters. In Terraform the provider only accepts `compute_mode = "SERVERLESS"` — for a classic-capable (hybrid) workspace **omit** `compute_mode`; never set `"HYBRID"` (plan fails). Details in [`gcp-2-deploy.md`](gcp-2-deploy.md).
+- **New workspaces auto-bind to the account's default regional metastore.** Decide attach-existing vs dedicated in `../unity-catalog-setup/SKILL.md` (*Metastore decision*) and use the propagation gate in `../unity-catalog-setup/GCP.md`.
 
 ## Required APIs on the workspace project
 
