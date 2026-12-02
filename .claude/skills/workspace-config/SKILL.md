@@ -114,10 +114,10 @@ Pick the destination before writing any Terraform. Audit logging is a day-2 remo
 | Destination | How | Cloud |
 |---|---|---|
 | **`system.access.audit` system table** | Query the table. No Terraform delivery resource. Databricks docs mark it **Public Preview**. Queries from dedicated-access compute need Databricks Runtime 15.4 LTS or above, and the workspace must have serverless compute enabled. | All |
-| **Account log delivery** (`databricks_mws_log_delivery`) | Delivers to a customer bucket. Shape differs by cloud (below). | AWS verified. GCP unverified (see gcp-3-gotchas.md). |
+| **Account log delivery** (`databricks_mws_log_delivery`) | Delivers to a customer bucket. Shape differs by cloud (below). | AWS verified. GCP does not work through Terraform today (see below). |
 | **Diagnostic settings** | Azure Monitor diagnostic settings on the workspace. | Azure (see below) |
 
-**Offer the system table as the alternative** whenever log delivery is blocked or unverified for the cloud. It is the default recommendation on GCP until the log delivery path is confirmed.
+**Offer the system table as the alternative** whenever log delivery is blocked or unverified for the cloud. On GCP, `system.access.audit` is the recommendation only when system schemas can be enabled. If enabling fails with the "Global UC is disabled" error below, there is no system-table path either: escalate to Databricks and record audit logging as NOT MET in the handover.
 
 ### `databricks_mws_log_delivery` (AWS)
 
@@ -150,7 +150,7 @@ Limits that bite stress-test re-runs:
 
 ### `databricks_mws_log_delivery` (GCP)
 
-**Not verified.** The provider page covers only AWS. It documents `credentials_id` as required, and describes only an AWS IAM role credential. Stress testing on GCP failed with `Invalid CredentialsId` because the provider sends an empty `credentials_id`. The GCP workaround and its import caveat are in [`../platform-provisioning/gcp-3-gotchas.md`](../platform-provisioning/gcp-3-gotchas.md). Confirm the GCP delivery path with Databricks before building it. If it is not supported, use `system.access.audit`.
+Not usable through Terraform today. The provider page covers only AWS and describes only an AWS IAM role credential. Stress testing on GCP failed with `Invalid CredentialsId` because the provider sends an empty `credentials_id`. Do not work around this with an account API call or `terraform import` (see [`../platform-provisioning/gcp-3-gotchas.md`](../platform-provisioning/gcp-3-gotchas.md)). Use `system.access.audit` if system schemas can be enabled; otherwise escalate to Databricks and record audit log delivery as NOT MET.
 
 ### Azure diagnostic settings
 
@@ -165,7 +165,7 @@ Terraform for the diagnostic setting itself is not verified in this pass. The ca
 
 ### Global UC error when enabling system schemas
 
-Stress testing on GCP failed with `cannot create system schema: Global UC is disabled for EnableSystemSchema`. **The cause is not documented in the pages checked here.** Do not assume a fix. Report it, and fall back to `system.access.audit` if the customer needs audit data now. Log delivery is still an option if it is verified for the cloud.
+Stress testing on GCP failed with `cannot create system schema: Global UC is disabled for EnableSystemSchema`. **The cause is not documented in the pages checked here.** Do not assume a fix. This error also blocks the `system.access.audit` path, so escalate to Databricks and record audit logging as NOT MET in the handover. Do not substitute a log delivery workaround.
 
 ## Destroying infrastructure
 

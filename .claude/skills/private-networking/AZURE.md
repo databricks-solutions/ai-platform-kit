@@ -78,6 +78,13 @@ resource "databricks_mws_ncc_private_endpoint_rule" "adls_dfs" {
   group_id                       = "dfs"   # ADLS Gen2 (hierarchical namespace)
 }
 
+resource "databricks_mws_ncc_private_endpoint_rule" "adls_blob" {
+  provider                       = databricks.mws
+  network_connectivity_config_id = databricks_mws_network_connectivity_config.ncc.network_connectivity_config_id
+  resource_id                    = azurerm_storage_account.catalog.id
+  group_id                       = "blob"
+}
+
 resource "databricks_mws_ncc_binding" "ncc" {
   provider                       = databricks.mws
   network_connectivity_config_id = databricks_mws_network_connectivity_config.ncc.network_connectivity_config_id
@@ -85,7 +92,7 @@ resource "databricks_mws_ncc_binding" "ncc" {
 }
 ```
 
-- **`group_id` choice (partly verified).** The provider docs show `blob` and `dfs` as the storage sub-resource types, and note that root DBFS needs both a `blob` and a `dfs` endpoint. **Which group IDs a given UC path needs is not verified here.** For ADLS Gen2 external locations, `dfs` is the expected choice. Add a `blob` rule only if the access path needs it, and confirm during the dry run or the first query.
+- **`group_id` rule (one rule for this path).** Create NCC rules for BOTH `dfs` and `blob` on each locked-down storage account. This is the same baseline as the direct private endpoints for classic compute in `unity-catalog-setup/AZURE.md` ("Storage network hardening and CMK", step 2). A `dfs`-only rule is not enough, because some storage operations hit the `blob` endpoint. The provider docs show both sub-resource types, and root DBFS needs both. Confirm the set during the dry run or the first query.
 - **Approval (customer-side action).** The rule stays `PENDING` until the storage account's private endpoint connection is approved. In the Azure portal this is the storage account's Networking > Private endpoint connections blade. Include this approval in the plan, and check `connection_state` reaches `ESTABLISHED` before running queries.
 - **Storage firewall.** The storage account must allow the private endpoint path. Setting it to deny public access is a separate customer decision. Do not change it without approval.
 - **Egress policy storage fields (Azure).** Storage destinations in a `databricks_account_network_policy` use `azure_storage_account`, `azure_storage_service` (for example `blob` or `dfs`), and `storage_destination_type = "AZURE_STORAGE"`. Those are the provider schema's fields. **The exact combination for a given storage account is not verified here.** Run the policy in `DRY_RUN` first and check the denial log before `ENFORCED`.

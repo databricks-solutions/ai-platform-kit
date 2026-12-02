@@ -106,4 +106,3 @@ Rules take effect only in `ESTABLISHED`. Approving a connection on the target si
 - For workspace creation and infrastructure provisioning, see **platform-provisioning**.
 - For Unity Catalog setup after workspace is provisioned, see **unity-catalog-setup**.
 - For audit log delivery and `system.access` tables, see **workspace-config** (Audit logs section).
-- For Unity Catalog setup after workspace is provisioned, see **unity-catalog-setup**.

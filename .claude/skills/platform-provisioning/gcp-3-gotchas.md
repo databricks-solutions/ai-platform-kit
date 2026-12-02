@@ -133,17 +133,14 @@ Keep `google-id` on the account-level provider; switch only the workspace provid
 
 ## `databricks_mws_log_delivery` fails with `Invalid CredentialsId` on GCP
 
-Symptom: `databricks_mws_log_delivery` fails on GCP with `Invalid CredentialsId` (seen on three stress-test runs). The provider sends an empty `credentials_id`, and GCP has no credential configuration to point at. This is the same root cause in each run.
+Symptom: `databricks_mws_log_delivery` fails on GCP with `Invalid CredentialsId` (seen on three stress-test runs). The provider sends an empty `credentials_id`. The provider docs describe only an AWS IAM role credential and have no GCP example, so GCP log delivery through Terraform currently fails.
 
-What the provider docs say (verified): `credentials_id` is **required**. The page describes only an AWS IAM role credential, and it has no GCP example or GCP note. So the GCP variant is not documented.
+Do NOT work around it:
+- Never create a log delivery configuration outside Terraform (no account API call, no `terraform import`). The provider docs say import is not supported, and a configuration cannot be deleted, only disabled, with at most two enabled account-level configurations. A workaround leaves state drift and limits you cannot clear.
 
-Workaround used in stress testing (**unverified**, read the caveat):
-1. Create the log delivery configuration through the account-level log delivery API, with no `credentials_id`.
-2. `terraform import` it into state so later applies are clean.
-
-**Caveat:** the provider reference says `databricks_mws_log_delivery` **does not support import**. Step 2 may fail, or may create drift. Test it in a sandbox before you rely on it. Also check the GCP delivery path with Databricks first. If GCP log delivery is not supported for this account, use the `system.access.audit` system table instead. See [`../workspace-config/SKILL.md`](../workspace-config/SKILL.md) (Audit logs section).
-
-Before creating any log delivery configuration, remember that you cannot delete one, only disable it, and the account allows at most two enabled account-level configurations. Clean up before retrying.
+Path on GCP:
+1. Use the `system.access.audit` system table when system schemas can be enabled (see the Audit logs section in `../workspace-config/SKILL.md`).
+2. If system schemas cannot be enabled (the "Global UC is disabled" error), escalate to Databricks and record audit log delivery as NOT MET in the handover.
 
 ## Cross-references
 
