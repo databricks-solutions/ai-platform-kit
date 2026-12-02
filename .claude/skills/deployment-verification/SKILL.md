@@ -1,6 +1,6 @@
 ---
 name: databricks-deployment-verification
-description: "MANDATORY post-deployment verification. After any workspace + Unity Catalog deployment, you MUST run all THREE compute paths against a UC table — classic cluster, serverless SQL warehouse, serverless notebook job. Skipping any of the three is incomplete work. Use whenever a workspace + UC has been freshly deployed or modified."
+description: "MANDATORY post-deployment verification. After any workspace + Unity Catalog deployment, you MUST run all THREE compute paths against a UC table — classic cluster, serverless SQL warehouse, serverless notebook job. Skipping any of the three without a recorded SKIPPED-WITH-REASON is incomplete work. Verification objects must be cleaned up before it is marked done. Use whenever a workspace + UC has been freshly deployed or modified."
 ---
 
 # Deployment Verification — THE THREE PATHS RULE
@@ -13,6 +13,8 @@ description: "MANDATORY post-deployment verification. After any workspace + Unit
 >
 > Each must read AND write a UC table end-to-end (CREATE → INSERT → SELECT → DROP).
 >
+> The only exception is a `SKIPPED-WITH-REASON` under "When to skip" below. Cleanup of the verify objects is REQUIRED (see "Cleanup").
+>
 > One success on serverless does NOT count as verified. Classic must work too — that's where most real-world skill bugs live (cluster policies, init scripts, custom AMIs, SCC/PrivateLink port story, JVM warmup interactions with private storage, `data_security_mode` enforcement). If you only test serverless you're testing the easy path.
 
 ## Approval gate for the verification resources
@@ -20,10 +22,10 @@ description: "MANDATORY post-deployment verification. After any workspace + Unit
 Verification is **mandatory** (never skip it), but the verification itself creates real remote resources — a classic cluster, a PRO SQL warehouse, a notebook, and a job. Those are mutations, so before creating them present ONE plan and get explicit approval:
 
 1. **Target** -- the workspace and the `--profile` (or host) you will verify against.
-2. **Change set** -- the exact verify-* resources you will create (cluster, warehouse, notebook, job) and the UC table you will CREATE/INSERT/SELECT/DROP. Batched: one approval for the whole verification run, not one prompt per resource.
+2. **Change set** -- the exact verify-* resources you will create (cluster, warehouse, notebook, job) and the UC table you will CREATE/INSERT/SELECT/DROP. Include the cleanup list (the same objects to destroy or delete) so cleanup is approved with the run. Batched: one approval for the whole verification run, not one prompt per resource.
 3. **Wait for explicit approval**, then create **only** those resources.
 4. **Retry / recovery** uses the same gate — never create extra resources without re-approval.
-5. **Cleanup** (below) destroys only the verify-* resources this run created, and reports what it removed.
+5. **Cleanup** (below) is required. It destroys only the verify-* resources this run created, and reports what it removed.
 
 "Mandatory" means you must not declare a deployment done without running verification — it does not mean skipping this approval. It is the default for interactive use; auto-approve / headless mode is the customer's choice and responsibility (see SECURITY.md).
 
@@ -251,11 +253,14 @@ echo "$OUT" | grep -q "notebook verified" || { echo "FAIL: output didn't match";
 Run these phases at the END of every workspace + UC deployment, in this order:
 
 ```
-1. Verify all three paths PASS         → workspace is verified
+1. Verify all three paths PASS (or SKIPPED-WITH-REASON) → workspace is verified
 2. If any path FAILS                   → diagnose, fix, RE-RUN ALL THREE
 3. Save verification artifacts         → see "What to save" below
 4. Update transcript with PASS/FAIL    → per path
+5. Cleanup + final check               → see "Cleanup". Verification is NOT complete until this passes.
 ```
+
+Run verification while the deployer's IP is still allowed. If the deployer IP is on a temporary IP access list entry, do not remove that entry until this workflow is finished (see `workspace-config/SKILL.md`, IP access lists).
 
 **What to save (in the deployment dir):**
 
@@ -266,7 +271,8 @@ Run these phases at the END of every workspace + UC deployment, in this order:
   {
     "classic":    {"status": "PASS|FAIL", "duration_s": 720, "cluster_id": "0503-...", "error": null},
     "serverless": {"status": "PASS|FAIL", "duration_s": 8,   "warehouse_id": "...",    "error": null},
-    "notebook":   {"status": "PASS|FAIL", "duration_s": 45,  "job_id": "...", "run_id": "...", "error": null}
+    "notebook":   {"status": "PASS|FAIL", "duration_s": 45,  "job_id": "...", "run_id": "...", "error": null},
+    "cleanup":    {"status": "CLEAN|KEPT", "removed": ["cluster 0503-...", "..."], "kept": [], "final_check": "PASS|FAIL"}
   }
   ```
 
@@ -279,10 +285,15 @@ You may skip a path ONLY if:
   - The workspace was created with `compute_mode = "SERVERLESS"` (GCP only) — these workspaces have no worker environments and classic clusters cannot run, period. `databricks clusters create` returns `Current organization X does not have any associated worker environments`. This is structural, not a skip-for-convenience.
   - **GCP-specific:** PSC-backend-only workspace + UC — classic compute nodes cannot reach the UC API through PSC-backend-only routing (`403 Unauthorized network access to workspace`). If the customer truly needs classic + UC + PSC, they need PSC frontend too. Log this as `SKIPPED-WITH-REASON` and recommend adding frontend PSC or switching to serverless workflows.
   Log the reason in `verification.json` with `"status": "SKIPPED-WITH-REASON"`. Do NOT skip classic just because cold-start is slow.
-- **Skip serverless** — only when the customer explicitly forbids serverless (regulated FSI / banking with no serverless approval) AND the workspace genuinely does not have serverless enabled. Log the reason.
-- **Skip notebook job** — only when serverless job compute is not available in the region. (Rare today.) Log the reason.
+- **Skip serverless (Path 2 and Path 3 together)** — only when one of:
+  - The workspace genuinely does not have serverless enabled AND the customer explicitly forbids serverless (regulated FSI / banking with no serverless approval). Log the reason.
+  - **The customer explicitly forbids creating serverless compute, even temporarily, for this verification.** This is valid only after you have explained once why the check matters: serverless SQL and serverless job compute are the only way to test those two planes, so any configuration gap in them stays uncaught. Record the customer's own words verbatim in `reason`, for example `"reason": "Customer said: '<their words>'"`. Classic (Path 1) still runs in full.
+  Log the reason in `verification.json` with `"status": "SKIPPED-WITH-REASON"` for each skipped path. Do not re-ask the customer to change their mind on every run; the recorded reason stands until they say otherwise.
+- **Skip notebook job** — only when serverless job compute is not available in the region (rare today), or under the customer-forbids rule above (which skips Path 2 and Path 3 together). Log the reason.
 
 **Default: run all three.** "Took too long" / "use case is serverless-first" / "POC scope" are NOT valid reasons. The point of verification is to find configuration gaps, not to validate the customer's preferred path.
+
+A run with recorded skips is reported as **"verified with skips: <list>"**, never as plain "verified". The customer must see the skipped planes in the handover.
 
 ## Optional 4th path: external-table read
 
@@ -345,17 +356,43 @@ Error: cannot create cluster: Cluster <name> already exists
 
 ## Cleanup
 
-After PASS, clean up **only the verify-* resources this run created** (never anything else), and report to the customer exactly what you removed:
+Cleanup is **REQUIRED**. Verification is not finished until every verify object this run created has been removed, or the customer has explicitly kept it. Do it in the same session as the run, and include it in the approved change set.
+
+Clean up **only the verify-* resources this run created** (never anything else). Two methods, in order of preference:
+
+1. **Terraform destroy** of the verify resources (they are in `verification.tf`, so they are in state):
 
 ```bash
-# Drop verify objects (idempotent — they were already DROPped per-path, but kill the resources)
 terraform destroy -target=databricks_cluster.verify_classic
 terraform destroy -target=databricks_sql_endpoint.verify_serverless
 terraform destroy -target=databricks_job.verify_notebook
 terraform destroy -target=databricks_notebook.verify_notebook
 ```
 
-Or leave them in place if the customer wants the warehouses/clusters for ongoing work — but tag them clearly with `purpose=deployment-verification` so they can be found. Never delete pre-existing resources you did not create in this run to "make room" or reset state; if something is in the way, report it and ask.
+2. **Explicit deletes in the same session** for verify objects that are not in state (for example, a run that was interrupted, or objects created outside `verification.tf`). Delete the cluster, warehouse, job, or notebook by ID and record each ID:
+
+```bash
+databricks clusters delete --cluster-id "$CID" --profile "$WS_PROFILE"
+databricks warehouses delete "$WID" --profile "$WS_PROFILE"
+databricks jobs delete "$JID" --profile "$WS_PROFILE"
+databricks workspace delete /Shared/verify_notebook --profile "$WS_PROFILE"
+```
+
+**Final check (required).** After cleanup, list the workspace and confirm nothing with the verify prefix is left. The check passes only when every list is empty:
+
+```bash
+databricks clusters list --profile "$WS_PROFILE" --output json | jq -r '.[] | select(.cluster_name | startswith("verify-")) | .cluster_id'
+databricks warehouses list --profile "$WS_PROFILE" --output json | jq -r '.[] | select(.name | startswith("verify-")) | .id'
+databricks jobs list --profile "$WS_PROFILE" --output json | jq -r '.[] | select(.settings.name | startswith("verify-")) | .job_id'
+databricks workspace list /Shared --profile "$WS_PROFILE" | grep -w verify_notebook
+# Tables: SHOW TABLES IN <catalog>.<schema> LIKE 'verify_*' via the Statement Execution API (one statement per call).
+```
+
+Report the final check result and the list of removed IDs to the customer, and record them in `verification.json` under `cleanup`.
+
+**Kept objects.** A verify object stays only if the customer explicitly asks to keep it for ongoing work. Get that approval, record it under `cleanup.kept` with its ID, and tell the customer it still exists.
+
+Never delete pre-existing resources you did not create in this run to "make room" or reset state. If something is in the way, or a delete fails, report it and ask. Do not mark the verification complete while a verify object is left unexplained.
 
 ## How this skill is referenced from other skills
 

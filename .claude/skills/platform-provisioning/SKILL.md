@@ -119,7 +119,7 @@ Once you know the cloud (read the cloud-specific file AWS.md/AZURE.md/GCP.md), v
 - Network: VNet/VPC injection + no public IP (Secure Cluster Connectivity) as the default
 - Metastore: self-managed with own storage (never rely on auto-provisioned/vending-machine metastore)
 - Service principals for CI/CD: create per-env if multi-environment
-- IaC: always use Terraform (recommend this as the deployment method)
+- **Terraform only.** All persistent resources and settings go through Terraform. That includes workspaces, metastore assignments, UC catalogs and external locations, their bindings (including workspace bindings), bucket and storage policies, SQL warehouses, cluster policies, secret scopes, IP access lists, and workspace settings such as `enableIpAccessLists`. CLI and REST API calls are for reads (`list`, `get`, status checks), for verification runs, and for short-lived verification objects that are cleaned up under `deployment-verification`. A persistent object created outside Terraform is a defect. If something cannot be done in Terraform, say so in the plan, get explicit approval for the manual step, and record it in the handover so it can be imported or reconciled later.
 - See `unity-catalog-setup` skill (especially the cloud-specific file) for detailed storage patterns, external location hygiene, and role assignments
 
 ## Security Pre-checks
@@ -370,37 +370,13 @@ Use these when the customer needs Enterprise features (CMK, Private Link, ESC, c
 
 **This is MANDATORY after every deployment. Do not skip.** Present the verification resource plan and get approval first (see the approval gate in `deployment-verification/SKILL.md`) — "mandatory" means you must run verification, not that you skip that approval.
 
-Create 3 test notebooks via the Databricks REST API and launch them as parallel one-time job runs:
+Verification is defined in `deployment-verification/SKILL.md`. Follow that skill, not this section. It sets the three paths (classic cluster, serverless SQL warehouse, serverless notebook job), the CREATE/INSERT/SELECT/DROP test on a UC table, the pass criteria, the `SINGLE_USER` cluster requirement, the approval gate, and the mandatory cleanup.
 
-**Test 1: Classic cluster** (num_workers=1)
-- Write and read a Unity Catalog table
-- Compute: new_cluster with num_workers=1, latest LTS runtime, data_security_mode="USER_ISOLATION" (or "SINGLE_USER")
-- CRITICAL: data_security_mode is REQUIRED for classic clusters to access Unity Catalog. Without it, the cluster starts but all UC queries fail with `[UC_NOT_ENABLED]`.
-- **AWS:** Some node types (m5.large, etc.) require `ebs_volume_count >= 1`. Include EBS config in the cluster spec.
-- **Note:** First classic cluster on a brand-new workspace may take 10-15 min to start (JVM warmup + UC metadata resolution). If it hangs >30 min with USER_ISOLATION, cancel and retry with SINGLE_USER — this is a known transient issue on fresh workspaces.
-
-**Test 2: SQL warehouse** (PRO)
-- Write and read a Unity Catalog table
-- Compute: create or use existing SQL warehouse, PRO type
-- **Alternative:** Use the Statement Execution API (`POST /api/2.0/sql/statements`) directly against a running warehouse. Faster and avoids notebook creation overhead.
-
-**Test 3: Serverless notebook**
-- Write and read a Unity Catalog table
-- Compute: serverless
-- **AWS:** Serverless job submission requires the multi-task `tasks` array format with `environment_key`, not the single-task format.
-
-Each test notebook does:
-```sql
-CREATE TABLE `<catalog>`.`<schema>`.platform_kit_test (id INT, msg STRING);
-INSERT INTO `<catalog>`.`<schema>`.platform_kit_test VALUES (1, 'provisioning verified');
-SELECT * FROM `<catalog>`.`<schema>`.platform_kit_test;
--- assert row count = 1
-DROP TABLE `<catalog>`.`<schema>`.platform_kit_test;
--- NOTE: backtick quoting handles catalog/schema names with hyphens.
--- Best practice: use underscores in names to avoid quoting issues entirely.
-```
-
-Submit all 3 as one-time job runs (`POST /api/2.1/jobs/runs/submit`), poll for completion, and report pass/fail per compute type. If a test fails, include the error message for diagnosis.
+- The verify resources are Terraform-managed (`verification.tf`). Do not create test notebooks, jobs, clusters, or warehouses through ad-hoc REST calls and leave them behind. Anything created for verification is destroyed in the same session, with the final check from `deployment-verification`.
+- The cleanup list is part of the same approved change set, so the customer approves creation and removal together.
+- Run verification while the deployer's IP is still allowed. Do not remove a temporary IP access list entry before verification is finished (see `workspace-config/SKILL.md`, IP access lists).
+- Recorded skips are allowed only as `SKIPPED-WITH-REASON` as defined in `deployment-verification`. Report the run as "verified with skips" when any path is skipped.
+- Open item: on AWS, serverless job submission may require the multi-task `tasks` array with `environment_key` rather than a single `notebook_task`. `deployment-verification` Path 3 uses the single-task form. Confirm on the first AWS run and update Path 3 in `deployment-verification` to match.
 
 ## Error Handling
 
