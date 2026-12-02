@@ -131,6 +131,20 @@ provider "databricks" {
 ```
 Keep `google-id` on the account-level provider; switch only the workspace provider. Or transfer UC object ownership to the SA explicitly via the account API before workspace-level applies.
 
+## `databricks_mws_log_delivery` fails with `Invalid CredentialsId` on GCP
+
+Symptom: `databricks_mws_log_delivery` fails on GCP with `Invalid CredentialsId` (seen on three stress-test runs). The provider sends an empty `credentials_id`, and GCP has no credential configuration to point at. This is the same root cause in each run.
+
+What the provider docs say (verified): `credentials_id` is **required**. The page describes only an AWS IAM role credential, and it has no GCP example or GCP note. So the GCP variant is not documented.
+
+Workaround used in stress testing (**unverified**, read the caveat):
+1. Create the log delivery configuration through the account-level log delivery API, with no `credentials_id`.
+2. `terraform import` it into state so later applies are clean.
+
+**Caveat:** the provider reference says `databricks_mws_log_delivery` **does not support import**. Step 2 may fail, or may create drift. Test it in a sandbox before you rely on it. Also check the GCP delivery path with Databricks first. If GCP log delivery is not supported for this account, use the `system.access.audit` system table instead. See [`../workspace-config/SKILL.md`](../workspace-config/SKILL.md) (Audit logs section).
+
+Before creating any log delivery configuration, remember that you cannot delete one, only disable it, and the account allows at most two enabled account-level configurations. Clean up before retrying.
+
 ## Cross-references
 
 - [`gcp-1-auth.md`](gcp-1-auth.md) — auth fundamentals

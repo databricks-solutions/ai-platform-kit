@@ -58,6 +58,38 @@ Use Network Connectivity Configuration when serverless SQL warehouses or serverl
 
 After attaching an NCC to a workspace or modifying NCC rules, wait approximately 10 minutes for changes to propagate to the serverless control plane. Queries attempted before propagation completes will fail with connection timeouts.
 
+### NCC to ADLS Gen2 / Blob storage (Terraform)
+
+Use this when serverless compute must reach a storage account that is locked down to private endpoints. The storage account side is the target, so no load balancer or PLS is needed.
+
+Verified against the provider reference for `databricks_mws_ncc_private_endpoint_rule`: `resource_id` is the storage account resource ID, and `group_id` is the sub-resource (`blob` in the provider example). `group_id` and `domain_names` are mutually exclusive.
+
+```hcl
+resource "databricks_mws_network_connectivity_config" "ncc" {
+  provider = databricks.mws
+  name     = "ncc-${var.prefix}"            # 3-30 chars, [0-9a-zA-Z-_]
+  region   = var.region
+}
+
+resource "databricks_mws_ncc_private_endpoint_rule" "adls_dfs" {
+  provider                       = databricks.mws
+  network_connectivity_config_id = databricks_mws_network_connectivity_config.ncc.network_connectivity_config_id
+  resource_id                    = azurerm_storage_account.catalog.id
+  group_id                       = "dfs"   # ADLS Gen2 (hierarchical namespace)
+}
+
+resource "databricks_mws_ncc_binding" "ncc" {
+  provider                       = databricks.mws
+  network_connectivity_config_id = databricks_mws_network_connectivity_config.ncc.network_connectivity_config_id
+  workspace_id                   = var.workspace_id
+}
+```
+
+- **`group_id` choice (partly verified).** The provider docs show `blob` and `dfs` as the storage sub-resource types, and note that root DBFS needs both a `blob` and a `dfs` endpoint. **Which group IDs a given UC path needs is not verified here.** For ADLS Gen2 external locations, `dfs` is the expected choice. Add a `blob` rule only if the access path needs it, and confirm during the dry run or the first query.
+- **Approval (customer-side action).** The rule stays `PENDING` until the storage account's private endpoint connection is approved. In the Azure portal this is the storage account's Networking > Private endpoint connections blade. Include this approval in the plan, and check `connection_state` reaches `ESTABLISHED` before running queries.
+- **Storage firewall.** The storage account must allow the private endpoint path. Setting it to deny public access is a separate customer decision. Do not change it without approval.
+- **Egress policy storage fields (Azure).** Storage destinations in a `databricks_account_network_policy` use `azure_storage_account`, `azure_storage_service` (for example `blob` or `dfs`), and `storage_destination_type = "AZURE_STORAGE"`. Those are the provider schema's fields. **The exact combination for a given storage account is not verified here.** Run the policy in `DRY_RUN` first and check the denial log before `ENFORCED`.
+
 ## Azure networking gotchas
 
 - **DNS zone collision (without hub-spoke):** The private DNS zone name `privatelink.azuredatabricks.net` is hardcoded. Multiple workspaces in separate resource groups each create their own zone, which works. But multiple workspaces in the SAME resource group collide on the zone name. Use hub-spoke or separate resource groups.

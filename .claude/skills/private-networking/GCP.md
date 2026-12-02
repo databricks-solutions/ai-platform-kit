@@ -238,6 +238,58 @@ resource "databricks_mws_private_access_settings" "pas" {
 
 This trade-off is real: you cannot have "no public access at creation" AND "UC bootstrapped from outside the VPC" simultaneously. Either bootstrap from inside the VPC (bastion / IAP) or accept the 2-phase pattern.
 
+## Serverless egress control on GCP (network policy)
+
+Verified: the `databricks_account_network_policy` resource and its `restriction_mode` / `policy_enforcement` fields are in the provider reference (see SKILL.md). Account-level provider alias: `databricks.mws` in this kit's convention.
+
+**Storage destinations for GCS take only two fields.** Verified in stress testing: `bucket_name` and `storage_destination_type`. Setting `region` fails with `Invalid fields for GOOGLE_CLOUD_STORAGE: region. Only bucket_name, storage_destination_type are allowed.` The provider schema lists `region` as a generic optional field, so do not copy AWS-style blocks into GCP code.
+
+```hcl
+resource "databricks_account_network_policy" "gcp_egress" {
+  provider          = databricks.mws
+  network_policy_id = "${var.prefix}-egress"
+
+  egress = {
+    network_access = {
+      restriction_mode = "RESTRICTED_ACCESS"
+
+      allowed_internet_destinations = [
+        {
+          destination               = "pypi.org"
+          internet_destination_type = "DNS_NAME"
+        }
+      ]
+
+      allowed_storage_destinations = [
+        {
+          storage_destination_type = "GOOGLE_CLOUD_STORAGE"
+          bucket_name              = var.allowed_gcs_bucket
+        }
+      ]
+
+      # Start in DRY_RUN. Switch to ENFORCED only after the customer approves the DRY_RUN_DENIAL review.
+      policy_enforcement = {
+        enforcement_mode = "DRY_RUN"
+      }
+    }
+  }
+}
+```
+
+Notes:
+- The block has no `account_id` argument. The provider reference lists only `network_policy_id`, `egress`, `ingress`, and `ingress_dry_run`, and exports `account_id`. The account-level provider supplies the account.
+- The `pypi.org` destination is only an example. Replace it with the customer's real destinations.
+- Bind the policy with `databricks_workspace_network_option` (`workspace_id`, `network_policy_id`). That resource is update-only and account-level.
+
+## NCC on GCP (private endpoint rules via PSC)
+
+**Status: not verified in this pass.**
+
+- Databricks docs for GCP describe NCCs as account-level regional constructs. Adding a private endpoint rule creates a Private Service Connect endpoint that connects to a customer-managed service attachment.
+- The provider reference for `databricks_mws_network_connectivity_config` and `databricks_mws_ncc_private_endpoint_rule` documents only AWS and Azure fields. **Do not write GCP HCL from memory.** Confirm the arguments against the provider version pinned for the deployment first. Otherwise, create the NCC and rules in the account console and record the result.
+- Where an NCC exists, the same binding applies: `databricks_mws_ncc_binding` (`network_connectivity_config_id`, `workspace_id`).
+- Per-region limit: a shared account hit `Too many Network Connectivity Configs ... in region` (seen in stress testing). Count existing NCCs in the target region before creating one. Reuse where possible, and delete only the NCCs this workflow created.
+
 ## Cross-references
 
 - [`SKILL.md`](SKILL.md) — when to use private networking at all, NCC for serverless egress

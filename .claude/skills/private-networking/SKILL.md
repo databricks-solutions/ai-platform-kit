@@ -50,7 +50,60 @@ Once you know the customer's cloud, read the cloud-specific file for architectur
 - **AWS** -- read AWS.md for VPC endpoint patterns (backend-only, full frontend+backend), NCC setup, and AWS-specific IAM and routing gotchas.
 - **GCP** -- read GCP.md for Private Service Connect (PSC) backend-only and full front+back patterns, service attachment lookup, DNS, and GCP-specific gotchas (UC API + PSC-backend-only limitation, the deprecated `ngrok-psc-endpoint` slot, public_access_enabled day-2 trap).
 
+## Serverless egress control (account network policies)
+
+This is a different control from NCC. A **network policy** decides where serverless compute is allowed to send traffic on the internet and to cloud storage. **NCC** (below) decides how serverless reaches private targets. Use a network policy when the customer asks to restrict outbound traffic from serverless, allow only specific buckets, or block internet destinations.
+
+Terraform objects (all account-level, so use the account provider alias):
+
+| Resource | Purpose | Notes |
+|---|---|---|
+| `databricks_account_network_policy` | Defines the policy: `network_policy_id`, `egress.network_access` (`restriction_mode`, allowed internet and storage destinations, `policy_enforcement`) | GA per provider docs. Verified against the provider reference. |
+| `databricks_workspace_network_option` | Binds a policy to a workspace: `workspace_id`, `network_policy_id` | Update-only. It cannot be created or deleted, and a workspace with no explicit assignment uses `default-policy`. |
+
+Rules:
+
+- **`restriction_mode` is required** inside `network_access`. `FULL_ACCESS` is unrestricted. `RESTRICTED_ACCESS` allows only the listed destinations. Blocked internet destinations are enforced in both modes and take precedence over allows.
+- **Internet destinations** use `internet_destination_type = "DNS_NAME"` plus `destination` (an FQDN). Blocked destinations accept DNS_NAME only.
+- **Storage destinations are per-cloud and the fields differ.** Use the field set in the cloud file (AZURE.md, AWS.md, GCP.md). Never copy fields across clouds. The GCS shape is `bucket_name` plus `storage_destination_type` only. Sending `region` for GCS fails with `Invalid fields for GOOGLE_CLOUD_STORAGE: region. Only bucket_name, storage_destination_type are allowed.` (seen in stress testing).
+- **Always set `policy_enforcement` explicitly.** The provider docs say that when it is omitted the enforcement mode defaults to ENFORCED. Start with `enforcement_mode = "DRY_RUN"`, which logs would-be denials to `system.access.outbound_network` (`DRY_RUN_DENIAL`) without blocking traffic. Review those denials with the customer. Change to `"ENFORCED"` only after the customer approves. Changing enforcement or internet access mode may require restarting compute or redeploying workloads. `dry_run_mode_product_filter` can scope dry run to specific products (empty means all products).
+- **Propagation.** Workspace binding changes can take up to 24 hours to propagate.
+- **Account limits.** A shared account has hit "maximum of 200 network policies" (seen in stress testing; the limit is not in the provider docs, so re-check it on the account). Reuse one policy per egress profile rather than one per workspace. Give every policy a unique, prefixed `network_policy_id` and record which workspaces bind to it.
+- **Cleanup.** Rebind affected workspaces to `default-policy` (or the intended replacement) before destroying a policy. The rebind-before-destroy order is a precaution. Its exact requirement is not verified here.
+
+Approval gate: creating a policy, binding a workspace, and changing enforcement from DRY_RUN to ENFORCED are all remote mutations. List each one in the change set. An ENFORCED policy can break serverless jobs that reach destinations you did not list, so get explicit approval for that step on its own.
+
+## NCC private endpoint rules (Terraform resources)
+
+- `databricks_mws_network_connectivity_config` -- account-level. `name` must match `^[0-9a-zA-Z-_]{3,30}$`. `region` is immutable, and only workspaces in the same region can reference the NCC. Changing either field forces a new resource.
+- `databricks_mws_ncc_private_endpoint_rule` -- one per target. Requires `network_connectivity_config_id`; the target arguments depend on the cloud (see the per-cloud files). Changing the target forces a new resource.
+- `databricks_mws_ncc_binding` -- attaches an NCC to a workspace with `network_connectivity_config_id` and `workspace_id`.
+
+**Rule lifecycle.** A rule's `connection_state` moves through:
+
+| State | Meaning | Action |
+|---|---|---|
+| `CREATING` | Creation in progress | Wait |
+| `PENDING` | Created and awaiting approval on the target side | Approve on the target (see per-cloud file) |
+| `ESTABLISHED` | Approved; rule is live | Nothing |
+| `CREATE_FAILED` | Creation failed | Read `error_message`, fix, recreate |
+| `REJECTED` | Target owner rejected the connection | Investigate; recreate after the fix |
+| `DISCONNECTED` | Removed by the target owner | Delete the rule |
+| `EXPIRED` | Not approved within 14 days | Recreate |
+
+Rules take effect only in `ESTABLISHED`. Approving a connection on the target side is a customer-side remote action, so list it in the approval plan.
+
+**Per-cloud status:**
+
+- **Azure** -- `resource_id` + `group_id` (for example `blob`, `dfs`) for a storage account, or `resource_id` + `domain_names` for a Private Link Service. See AZURE.md.
+- **AWS** -- `endpoint_service` + `resource_names` (S3 bucket names) for S3, or `endpoint_service` + `domain_names` for a VPC endpoint service. See AWS.md.
+- **GCP** -- Databricks docs describe NCC private endpoint rules as Private Service Connect endpoints on GCP. The provider reference for `databricks_mws_ncc_private_endpoint_rule` lists only AWS and Azure arguments, so **GCP HCL is not verified here**. See GCP.md.
+
+**Limits.** NCC counts are per region. A shared account hit `Too many Network Connectivity Configs ... in region` (seen in stress testing). Count existing NCCs in the target region before creating new ones, and reuse one NCC per region where the workspaces can share it. Delete only NCCs this workflow created (see the approval gate). The per-region limits in the Azure and AWS files come from earlier notes and were not re-verified in this pass.
+
 ## Cross-links
 
 - For workspace creation and infrastructure provisioning, see **platform-provisioning**.
+- For Unity Catalog setup after workspace is provisioned, see **unity-catalog-setup**.
+- For audit log delivery and `system.access` tables, see **workspace-config** (Audit logs section).
 - For Unity Catalog setup after workspace is provisioned, see **unity-catalog-setup**.
