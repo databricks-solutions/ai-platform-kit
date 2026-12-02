@@ -170,7 +170,9 @@ data "databricks_current_metastore" "this" {
   depends_on = [time_sleep.metastore_propagation]
   lifecycle {
     postcondition {
-      condition     = self.metastore_info[0].metastore_id == databricks_metastore_assignment.this.metastore_id
+      # try(): metastore_info is an EMPTY list while the workspace sees no metastore yet; a plain [0] index
+      # errors with "Invalid index" instead of failing the postcondition cleanly
+      condition     = try(self.metastore_info[0].metastore_id, "") == databricks_metastore_assignment.this.metastore_id
       error_message = "Workspace still bound to another metastore; wait a minute and re-apply (do NOT reassign via CLI)."
     }
   }
