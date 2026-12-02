@@ -110,7 +110,7 @@ Ask these questions before deploying. Use plain language — the customer may no
 **11. Tags** (ask once)
 > "Any required tags for your cloud resources (e.g., owner, cost-center, environment)? I'll apply them to everything."
 
-**Pricing tier — derive from requirements, then confirm with the customer:**
+**Pricing tier — derive from requirements, then confirm with the customer (the single copy of this logic; `gcp-3-gotchas.md` links here):**
 - Derive the tier from the answers above. Need private link, CMK, IP ACLs, or compliance (ESC)? → **Enterprise**. Otherwise → **Premium** (still includes Unity Catalog). On Azure the Terraform `sku` is still `"premium"`; "Enterprise" is account-level licensing, not a Terraform SKU value. See AZURE.md.
 - Tell the customer the derived tier AND its cost implication: Enterprise adds the security features listed above and is typically priced higher than Premium. The actual rate depends on their contract, so confirm the exact cost with their account team. Then ask them to confirm the tier ("Premium or Enterprise, OK?"). Record the confirmed answer.
 - Some accounts only offer ENTERPRISE (seen on GCP). If the account rejects PREMIUM, or the API creates a different tier than the one confirmed, STOP and report it to the customer. Do not silently accept the other tier. Get a decision before continuing.
@@ -222,7 +222,7 @@ Run `terraform apply` only after the customer confirms the plan. Monitor for err
 |---|---|---|---|---|
 | 1 | Network: VNet/VPC injection, no public IP (SCC), or private connectivity (PL/PSC) | `databricks_mws_networks`, `databricks_mws_private_access_settings`, VPC endpoints / PSC | Workspace read-back; network config matches | MET / NOT MET |
 | 2 | Public access (on/off) | `databricks_mws_private_access_settings` `public_access_enabled` (AWS default false, GCP default true; set it explicitly) | Read back the private access settings object | MET / NOT MET |
-| 3 | IP access list (customer-specified CIDRs) | `databricks_ip_access_list` + `databricks_workspace_conf` `enableIpAccessLists = "true"` | List IP access lists; confirm enforcement is on; confirm deployer IP is included | MET / NOT MET |
+| 3 | IP access list (customer-specified CIDRs) | `databricks_ip_access_list` + `databricks_workspace_conf` `enableIpAccessLists = "true"` | List IP access lists; confirm enforcement is on; `deployer_temp` present until the final approved apply, then removed (or kept by explicit agreement) | MET / NOT MET |
 | 4 | CMK / encryption at rest | `databricks_mws_customer_managed_keys` (`use_cases`: `MANAGED_SERVICES` and/or `STORAGE`) | Read back key config on the workspace | MET / NOT MET |
 | 5 | Compliance profile (ESC / CSP / HIPAA / etc.) | `enhanced_security_compliance` block | Read back compliance settings | MET / NOT MET |
 | 6 | Audit logging / log delivery | `databricks_mws_log_delivery` (`log_type` audit logs) | Read back log delivery config and confirm a log file lands | MET / NOT MET |
