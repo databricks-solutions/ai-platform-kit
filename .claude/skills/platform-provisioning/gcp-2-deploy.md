@@ -4,11 +4,11 @@ Workspace creation patterns and the resources you compose. Auth is covered in [`
 
 ## Compute mode: HYBRID vs SERVERLESS
 
-Databricks GCP workspaces have a `compute_mode` attribute that determines whether the workspace supports classic clusters (HYBRID) or only serverless (SERVERLESS). **The skill's older "GCP-managed VPC default" wording implied classic-capable — that is no longer the GCP API default.**
+Databricks GCP workspaces have a `compute_mode` attribute that determines whether the workspace supports classic clusters (HYBRID) or only serverless (SERVERLESS). The skill's older "GCP-managed VPC default" wording implied classic-capable. The Terraform behaviour below is what this kit relies on.
 
 | Mode | What works | What doesn't | When to use |
 |---|---|---|---|
-| **SERVERLESS** (newer default if `compute_mode` is omitted in some API paths) | Serverless SQL warehouses, serverless job compute, serverless notebooks | Classic clusters (no worker environments) | POCs, customers who only need serverless, regulated serverless-only mandates |
+| **SERVERLESS** (Terraform: set `compute_mode = "SERVERLESS"` explicitly; omitting it creates a classic-capable workspace) | Serverless SQL warehouses, serverless job compute, serverless notebooks | Classic clusters (no worker environments) | POCs, customers who only need serverless, regulated serverless-only mandates |
 | **HYBRID** | Classic clusters + serverless | — | Production with classic-cluster requirements, custom init scripts, jobs needing specific node types, dbt-on-classic |
 
 **In Terraform, the provider only accepts `compute_mode = "SERVERLESS"`** (databricks provider 1.9x–1.145+: `expected compute_mode to be one of ["SERVERLESS"], got HYBRID`). So:
@@ -16,6 +16,8 @@ Databricks GCP workspaces have a `compute_mode` attribute that determines whethe
 - **Serverless-only workspace → `compute_mode = "SERVERLESS"`**, plus the `lifecycle` block below.
 
 (The account API / `databricks account workspaces create --json` does accept `"compute_mode": "HYBRID"`; that path is only for non-Terraform deployments.)
+
+**API-path default: not verified in this pass.** The Terraform behaviour above (unset means classic-capable) comes from the provider docs. On the account API path, send `compute_mode` explicitly and do not infer the default from Terraform.
 
 **SERVERLESS workspaces need `lifecycle { ignore_changes = [cloud_resource_container] }`.** Without it a later plan can show `databricks_mws_workspaces` as *must be replaced* (ForceNew on `cloud_resource_container`), and an apply — especially a `-target` apply — **recreates the workspace**. Always read the plan's replace count before applying; never `-target` the workspace module.
 
@@ -30,8 +32,8 @@ resource "databricks_mws_workspaces" "this" {
       project_id = var.google_project
     }
   }
-  # compute_mode: omit for a classic-capable (hybrid) workspace; "SERVERLESS" for serverless-only
-  # (then also: lifecycle { ignore_changes = [cloud_resource_container] })
+  # compute_mode: omit for a classic-capable (hybrid) workspace.
+  # For serverless-only, use the SERVERLESS example below.
 
   # network_id + private_access_settings_id for BYOVPC + PSC, omit for managed-VPC
   network_id                 = databricks_mws_networks.this.network_id
@@ -41,6 +43,31 @@ resource "databricks_mws_workspaces" "this" {
     google_compute_subnetwork.workspace,
     databricks_mws_networks.this,
   ]
+}
+```
+
+**Serverless-only example (Terraform).** Set `compute_mode` explicitly and keep the `lifecycle` block. Use the same `network_id` and `private_access_settings_id` as the pattern above if the workspace uses BYOVPC + PSC, or omit both for managed VPC.
+
+```hcl
+resource "databricks_mws_workspaces" "serverless" {
+  provider       = databricks.mws
+  account_id     = var.databricks_account_id
+  workspace_name = "${var.prefix}-ws"
+  location       = var.google_region
+  compute_mode   = "SERVERLESS"       # provider accepts only this value; omit for hybrid
+
+  cloud_resource_container {
+    gcp {
+      project_id = var.google_project
+    }
+  }
+
+  # network_id = databricks_mws_networks.this.network_id                              # BYOVPC only
+  # private_access_settings_id = databricks_mws_private_access_settings.this.private_access_settings_id  # PSC only
+
+  lifecycle {
+    ignore_changes = [cloud_resource_container]   # without this, a later plan can force replacement
+  }
 }
 ```
 

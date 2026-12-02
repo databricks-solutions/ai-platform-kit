@@ -117,7 +117,7 @@ Once you know the cloud (read the cloud-specific file AWS.md/AZURE.md/GCP.md), v
 - IAM role / access connector names: auto-generate
 - Schemas: create bronze, silver, gold (medallion) in each catalog
 - Network: VNet/VPC injection + no public IP (Secure Cluster Connectivity) as the default
-- Metastore: self-managed with own storage (never rely on auto-provisioned/vending-machine metastore)
+- Metastore: self-managed with own storage (never rely on auto-provisioned/vending-machine metastore). Attach-existing vs dedicated is decided in the *Metastore decision* in `../unity-catalog-setup/SKILL.md`; an existing metastore is a reuse candidate only if it is self-managed (customer storage root, known owner, assignments).
 - Service principals for CI/CD: create per-env if multi-environment
 - IaC: always use Terraform (recommend this as the deployment method)
 - See `unity-catalog-setup` skill (especially the cloud-specific file) for detailed storage patterns, external location hygiene, and role assignments

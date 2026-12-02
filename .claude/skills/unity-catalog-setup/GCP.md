@@ -183,7 +183,7 @@ Rules:
 - **Never "fix" the binding with `databricks account metastore-assignments update` or a raw API call** — it drifts from state and the next apply fights it. Re-apply instead.
 - **Never use `terraform apply -target=databricks_metastore_assignment...`** — on GCP a targeted apply can plan a replacement of `databricks_mws_workspaces` (see `../platform-provisioning/gcp-2-deploy.md`, SERVERLESS `ignore_changes`).
 - **SQL warehouses cache the metastore.** If a warehouse was running while the binding changed, stop/start it and confirm `SELECT current_metastore()` returns the intended id before verification.
-- On teardown a dedicated metastore must be removed with `force_destroy = true` on `databricks_metastore` (it holds the catalogs).
+- On teardown a dedicated metastore must be removed with `force_destroy = true` on `databricks_metastore` (it holds the catalogs). Only with explicit customer approval; this deletes all catalogs in it.
 
 ## Metastore owner when impersonation-created
 
