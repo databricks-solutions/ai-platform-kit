@@ -53,6 +53,7 @@ Ask these questions before deploying. Use plain language — the customer may no
 
 **1. Cloud and region**
 > "Which cloud are you on (Azure / AWS / GCP) and what region should the workspace go in?"
+- Check the requested region against the supported-region list before confirming it. GCP: the "Supported GCP regions" section in `GCP.md` (e.g. europe-west4 is NOT supported). AWS: the supported-region notes in `AWS.md`. If the region is unsupported, say so and offer the nearest supported option. Do not write HCL for an unsupported region.
 
 **2. New or existing Databricks account?**
 > "Do you already have a Databricks account, or do we need to set one up from scratch?"
@@ -66,6 +67,12 @@ Ask these questions before deploying. Use plain language — the customer may no
 > "Is this for a quick proof-of-concept, or a production setup that needs to be hardened?"
 - POC/evaluation → simpler setup, can use managed networking, skip some hardening
 - Production → VNet/VPC injection, proper IAM, encryption, monitoring
+
+**4a. Cost and budget** (always ask)
+> "What's the expected monthly spend or budget for this workspace? Do you want guardrails on compute — for example, a cap on cluster size, auto-termination on idle clusters, warehouse sizing and auto-stop, and budget tags so usage can be attributed to a cost center?"
+- Record the answer as agreed requirements (see the pre-handover check in Step 6).
+- Default guardrails to propose if the customer has no preference: cluster policy with max_workers cap and autotermination_minutes; SQL warehouses with auto_stop_mins set (not 0); `custom_tags` on compute and warehouses; a budget policy (`databricks_budget_policy`, account-level) if they want usage attributed to a budget.
+- Do not guess a dollar figure. If they give no budget, record "no budget given" and say so in the handover.
 
 **Round 2: Security and networking** (ask for production; skip or use defaults for POC)
 
@@ -103,10 +110,10 @@ Ask these questions before deploying. Use plain language — the customer may no
 **11. Tags** (ask once)
 > "Any required tags for your cloud resources (e.g., owner, cost-center, environment)? I'll apply them to everything."
 
-**Pricing tier logic — determine automatically, don't ask directly:**
-- Need private link, CMK, IP ACLs, or compliance (ESC)? → **Enterprise** tier required (note: on Azure, the Terraform `sku` is still `"premium"` — "Enterprise" is an account-level licensing concept, not a Terraform SKU value. See AZURE.md.)
-- Otherwise → **Premium** is sufficient (still includes Unity Catalog)
-- Tell the customer: "Based on your requirements, you'll need Enterprise/Premium tier" — don't make them figure it out
+**Pricing tier — derive from requirements, then confirm with the customer:**
+- Derive the tier from the answers above. Need private link, CMK, IP ACLs, or compliance (ESC)? → **Enterprise**. Otherwise → **Premium** (still includes Unity Catalog). On Azure the Terraform `sku` is still `"premium"`; "Enterprise" is account-level licensing, not a Terraform SKU value. See AZURE.md.
+- Tell the customer the derived tier AND its cost implication: Enterprise adds the security features listed above and is typically priced higher than Premium. The actual rate depends on their contract, so confirm the exact cost with their account team. Then ask them to confirm the tier ("Premium or Enterprise, OK?"). Record the confirmed answer.
+- Some accounts only offer ENTERPRISE (seen on GCP). If the account rejects PREMIUM, or the API creates a different tier than the one confirmed, STOP and report it to the customer. Do not silently accept the other tier. Get a decision before continuing.
 
 **Permissions pre-check — verify after intake, before deploying:**
 Once you know the cloud (read the cloud-specific file AWS.md/AZURE.md/GCP.md), verify the customer has the required permissions for their chosen deployment type. If they don't, tell them exactly what's missing before proceeding.
@@ -208,6 +215,30 @@ Run `terraform apply` only after the customer confirms the plan. Monitor for err
 - For config errors, fix the HCL and re-run plan first
 
 ### Step 6: Show results and configure CLI access
+
+**Pre-handover requirements check (MANDATORY before you report "done").** Modelled on the Post-UC Checklist in `unity-catalog-setup/SKILL.md`. Build the list from everything the customer stated or approved during intake and planning. Then, for each item, name the deployed resource or setting that satisfies it and how you verified it (a read-back via API, CLI, or a test). If it is not met, mark it NOT MET and give the reason.
+
+| # | Requirement (as agreed) | Deployed resource / setting | Verified how | Status |
+|---|---|---|---|---|
+| 1 | Network: VNet/VPC injection, no public IP (SCC), or private connectivity (PL/PSC) | `databricks_mws_networks`, `databricks_mws_private_access_settings`, VPC endpoints / PSC | Workspace read-back; network config matches | MET / NOT MET |
+| 2 | Public access (on/off) | `databricks_mws_private_access_settings` `public_access_enabled` (AWS default false, GCP default true; set it explicitly) | Read back the private access settings object | MET / NOT MET |
+| 3 | IP access list (customer-specified CIDRs) | `databricks_ip_access_list` + `databricks_workspace_conf` `enableIpAccessLists = "true"` | List IP access lists; confirm enforcement is on; confirm deployer IP is included | MET / NOT MET |
+| 4 | CMK / encryption at rest | `databricks_mws_customer_managed_keys` (`use_cases`: `MANAGED_SERVICES` and/or `STORAGE`) | Read back key config on the workspace | MET / NOT MET |
+| 5 | Compliance profile (ESC / CSP / HIPAA / etc.) | `enhanced_security_compliance` block | Read back compliance settings | MET / NOT MET |
+| 6 | Audit logging / log delivery | `databricks_mws_log_delivery` (`log_type` audit logs) | Read back log delivery config and confirm a log file lands | MET / NOT MET |
+| 7 | Token lifetime / token policy | `databricks_workspace_conf` `maxTokenLifetimeDays` (and `enableTokensConfig` if tokens are disabled) | Read back workspace conf | MET / NOT MET |
+| 8 | Grants model (group-only UC grants, human admins granted on UC objects) | `databricks_grants` per securable, account-level groups | Read back grants; a human-admin member can see the catalog | MET / NOT MET |
+| 9 | Identity access (workspace entitlements per group/SP) | `databricks_mws_permission_assignment` (where IF is off) + `databricks_entitlements` | Member login / SP call succeeds without 403 (see `identity-governance`) | MET / NOT MET |
+| 10 | Region / data residency | Workspace region | Confirm region is on the supported list and matches the customer's residency requirement | MET / NOT MET |
+| 11 | Pricing tier (confirmed with customer) | Workspace `pricing_tier` | Read back the tier the API actually created and compare with the confirmed tier | MET / NOT MET |
+| 12 | Cost guardrails (cluster policy caps, auto-termination, warehouse auto-stop, budget policy / tags) | `databricks_cluster_policy`, `databricks_sql_endpoint` (`auto_stop_mins`), `databricks_budget_policy` (`custom_tags`) | Read back policy definitions and warehouse settings | MET / NOT MET |
+| 13 | Tags (customer-required) | `custom_tags` / provider default tags on cloud resources | Read back tags on the workspace and a sample of resources | MET / NOT MET |
+
+Rules:
+- **Never silently drop an agreed requirement.** If a requirement was agreed but cannot be deployed, it is NOT MET. Do not omit the row.
+- **Tell the customer every NOT MET row** with the reason, and ask how to proceed (fix now, accept the gap in writing, or defer). Do not describe the workspace as complete while any row is NOT MET without their decision.
+- A row marked "not applicable" must say why (for example, "no IP list requested").
+- Include the completed table in the handover output.
 
 Display prominently:
 - **Workspace URL** (the most important output)

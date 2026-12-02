@@ -105,6 +105,40 @@ Assign groups and users to specific workspaces with a permission level (USER or 
 
 On workspaces with identity federation enabled, `databricks_mws_permission_assignment` does not work — the API returns "APIs not available." Account-level groups are visible in workspaces automatically via identity federation — no explicit assignment needed. This affects Azure (always) and many newer AWS/GCP workspaces. Check if your workspace has identity federation enabled before adding permission assignment resources. If you get the error, simply remove them.
 
+### Workspace entitlements (`databricks_entitlements`)
+
+A workspace assignment (USER or ADMIN) does not grant every workspace capability. Entitlements control what a principal can use. Without them, a principal gets a 403 such as "This API is disabled for users without the workspace-access entitlement" or a message naming `databricks-sql-access`. In stress tests, a service principal in an account group that was assigned USER through `databricks_mws_permission_assignment` still lacked the entitlements and hit this 403.
+
+**After** the permission assignment, set entitlements explicitly for each account group, using the workspace-level provider:
+
+```hcl
+resource "databricks_entitlements" "data_engineers" {
+  provider              = databricks.workspace      # workspace-level provider
+  group_id              = databricks_group.data_engineers.id
+  workspace_access      = true                      # Workspace UI and Databricks One
+  databricks_sql_access = true                      # SQL UI and SQL endpoints (only if the group needs SQL)
+  allow_cluster_create  = false                     # set true ONLY if the customer agreed to it
+  depends_on            = [databricks_mws_permission_assignment.data_engineers]
+}
+```
+
+Rules:
+- Set exactly ONE of `group_id`, `user_id`, or `service_principal_id` per resource.
+- `allow_cluster_create` defaults to false. Enable it only when the customer agreed to it; it is a cost lever, so it belongs in the agreed cost guardrails.
+- **Service principals used for automation:** set entitlements on the SP itself (`service_principal_id`) as well. The stress-test SP that inherited nothing from its USER-assigned group still hit the 403.
+- Define entitlements in ONE place per principal. The provider docs say setting them both in `databricks_entitlements` and inside `databricks_group`, `databricks_user`, or `databricks_service_principal` leads to non-deterministic results.
+- `workspace_consume` (Databricks One only) cannot be combined with `workspace_access` or `databricks_sql_access`.
+- Attribute names above are from the `databricks_entitlements` provider docs (`workspace_access`, `databricks_sql_access`, `allow_cluster_create`, `group_id`, `user_id`, `service_principal_id`). Check the docs again if the provider version changes.
+
+**Verify with a member identity, not an admin.** Admins bypass the entitlement gate, so an admin test proves nothing. Authenticate as a member of the group (or as the SP) and make read-only calls:
+1. Confirm the identity: `databricks current-user me --profile <member-profile>`.
+2. Workspace access: list the workspace root (`databricks workspace list / --profile <member-profile>`). No 403 means `workspace_access` works.
+3. SQL access (if granted): run `SELECT 1` on a SQL warehouse the group can use. No 403 means `databricks_sql_access` works.
+
+A 403 that names an entitlement means that principal is missing the entitlement. Fix it in the approved change set (see the approval gate above) and re-verify. Do not report the identity as working until the member test passes.
+
+**Identity-federated workspaces:** On an identity-federated workspace, account groups show up in the workspace automatically, and `databricks_mws_permission_assignment` is not available (see the note above). Set `databricks_entitlements` with the group's ID in the same way. This is verified against the provider docs only, not against an identity-federated workspace test. Confirm it on the target workspace. If the apply fails, report it to the customer and do not work around it silently.
+
 ## Workflow: UC grants
 
 Grant permissions at the catalog and schema level to groups. Never to individual users.
@@ -167,6 +201,7 @@ A wrong account ID can make the apply succeed against the *wrong* account silent
 - **"SCIM conflict"** -- the user or group already exists at the account level. List first, then update the existing object instead of creating a new one.
 - **"Group with name X already exists"** -- account-level groups persist across deployments AND workspace deletions. **Always list existing groups first** via `GET /api/2.0/accounts/{id}/scim/v2/Groups` before creating. If the group exists, use `data.databricks_group` (data source) instead of `databricks_group` (resource) in Terraform. Alternatively, delete the stale group via SCIM API if it's from a previous deployment. Do NOT blindly create groups without checking — SCIM conflicts halt the entire terraform apply.
 - **"permissions are [...] but have to be [...]"** -- you used a legacy privilege name. Switch to modern names: USE_CATALOG, USE_SCHEMA, CREATE_TABLE, CREATE_FUNCTION, CREATE_SCHEMA, SELECT, MODIFY.
+- **403 "This API is disabled for users without the workspace-access entitlement"** (or a message naming `databricks-sql-access`) -- the principal has a workspace assignment but no entitlement. Add `databricks_entitlements` for that group or SP (see "Workspace entitlements" above), then re-run the member verification.
 - **"Principal does not exist" on `databricks_permissions` for a freshly-created account group** -- account-level SCIM groups created in the same `terraform apply` are visible to the UC plane (`databricks_grants`) immediately, but the **workspace ACL plane** (`databricks_permissions` on `sql_endpoint`, `cluster`, `job`, etc.) takes 5–10 minutes to see the new group. Symptom: UC grants succeed, then a workspace-resource grant a few resources later fails with `"Principal: GroupName(name=...) does not exist"`. **Three fixes:** (a) use `databricks_grants` only and let the customer set workspace-resource permissions in the UI later, (b) add `time_sleep { create_duration = "10m" }` between the group creation and the `databricks_permissions` resource, or (c) split into two `terraform apply` runs (group + UC grants in run 1, workspace ACLs in run 2).
 - **Customer claims "the group already exists" but it doesn't** -- happens when the customer is thinking of a group that exists in another workspace, in their IdP, or in a stale memory of a prior deployment. Always verify with `databricks account groups list --output json | jq '.[] | select(.displayName == "X")'` before deciding to use `data.databricks_group` vs `databricks_group`. If the group genuinely doesn't exist yet in the Databricks account, create it with `databricks_group` and bring the customer along.
 - **"You do not have permission to access this page in workspace ..."** when a human admin tries to view a catalog/external-location an SP just created -- workspace admin entitles access to the workspace UI but does NOT grant UC privileges. The SP that created the UC object owns it; nobody else sees it. **Fix:** add explicit grant blocks in the deploy:

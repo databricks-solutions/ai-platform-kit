@@ -48,6 +48,34 @@ Fetch from these at runtime for GCP Terraform patterns, in this order:
 2. **`https://github.com/databricks/terraform-databricks-sra`** — GCP section for enterprise hardening (CMEK, log delivery, exfil protection). Use when the field repo doesn't cover the security requirement.
 3. **`https://github.com/databricks/terraform-databricks-examples`** — broader GCP examples catalog. **Updates more slowly — verify provider versions and commit log before relying on it.** Note: check examples for GKE-era fields (`pod_ip_range_name`, `service_ip_range_name`, `gke_config`) and drop them; add the `db-<subnet>-ingress` firewall rule if missing.
 
+## Supported GCP regions
+
+Not every GCP region that exists is a Databricks region. Check the requested region against this list before you write HCL or confirm it with the customer. Source: Databricks docs, "Supported regions" for GCP (`https://docs.databricks.com/gcp/en/resources/supported-regions`, page last updated Oct 21, 2026, as fetched on 2026-12-02). Re-check the docs page if the date is old.
+
+| Region ID | Location |
+|---|---|
+| `asia-northeast1` | Tokyo, Japan |
+| `asia-south1` | Mumbai, India |
+| `asia-southeast1` | Singapore |
+| `australia-southeast1` | Sydney, Australia |
+| `europe-west1` | Belgium, Europe |
+| `europe-west2` | England, Europe |
+| `europe-west3` | Frankfurt, Germany |
+| `me-central2` | Dammam, Saudi Arabia |
+| `northamerica-northeast1` | Montréal, Canada |
+| `southamerica-east1` | São Paulo, Brazil |
+| `us-central1` | Iowa, US |
+| `us-east1` | South Carolina, US |
+| `us-east4` | Virginia, US |
+| `us-west1` | Oregon, US |
+| `us-west4` | Nevada, US |
+
+**Not supported: `europe-west4` (Netherlands).** Customers who ask for it need a different region. For EU residency, the nearest supported options are `europe-west3` (Frankfurt), `europe-west1` (Belgium), or `europe-west2` (London). Confirm with the customer which one meets their residency rules before you write HCL.
+
+Notes from the same page:
+- Some features are available only in a subset of regions. Check the Databricks feature-limits page before you rely on a feature in a region.
+- Some regions do not support GPU instance types. Check GCP's GPU region list before you request GPU node types.
+
 Provider + product docs:
 
 - `https://github.com/databricks/terraform-provider-databricks/blob/main/docs/guides/gcp-workspace.md`
