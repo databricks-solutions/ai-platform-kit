@@ -208,6 +208,8 @@ resource "databricks_job" "verify_notebook" {
 }
 ```
 
+**Serverless basis.** The Terraform provider docs for `databricks_job` say a task that sets none of `job_cluster_key`, `existing_cluster_id`, or `new_cluster` runs on serverless job compute. So the single-task `notebook_task` above is the documented shape. The provider docs require `environment_key` only for Python script, Python wheel and dbt tasks. **Not yet confirmed by a live AWS run.** If a run rejects this shape, switch to a task with `environment_key` plus a job-level `environment { environment_key = "..." spec { environment_version = "..." } }` block, and record the change in the handover.
+
 Then trigger and wait. **CRITICAL:** when you submit a job via `runs/submit` or trigger one via `run-now`, the API returns the OUTER run id, but `runs/get-output` errors with `"Retrieving the output of runs with multiple tasks is not supported"` if you query the outer id directly — even when there's only one task. You must extract the task-level run id first:
 
 ```bash

@@ -124,7 +124,13 @@ Notes on this pattern:
 
 1. **Enable with the deployer entry in place.** Create the lists and enable `enableIpAccessLists` in one approved plan. Keep `keep_deployer_access = true`.
 2. **Keep it through verification and handover.** `deployment-verification` runs from this IP, so it must still be allowed. Run verification before the entry is removed.
-3. **Remove it in one final apply, through Terraform only.** Only when the customer approves the handover, set `keep_deployer_access = false`, run `terraform plan`, review it, and apply. The entry is deleted in that apply. If other changes in the plan still need workspace API calls from this IP, apply them first and do the removal in the last apply.
+3. **Remove it in its own final apply, through Terraform only, with NO other workspace-level resources in the plan.** Only when the customer approves the handover, set `keep_deployer_access = false` and run `terraform plan -out=tfplan`. Then check the plan before applying. It must contain exactly one change, the deletion of the deployer entry:
+   ```bash
+   terraform show -json tfplan | jq -r '[.resource_changes[] | select(.mode == "managed" and .change.actions != ["no-op"]) | .address] | join("\n")'
+   # expected output, exactly one line:
+   # databricks_ip_access_list.deployer_temp[0]
+   ```
+   If the output lists anything else (workspace settings, clusters, grants, catalogs, bindings, or any other create, update or delete), stop. Do not apply. Apply those changes in an earlier approved apply while the entry still exists, then re-plan and repeat the check. Apply the removal only when the check passes.
 4. **Never remove the entry outside Terraform.** No notebook, job, CLI or API call, and no UI edit, is allowed to delete it. Those run inside the workspace and remove the access they depend on. This is the path that locked out earlier stress-test deployers.
 
 ### After the deployer entry is removed

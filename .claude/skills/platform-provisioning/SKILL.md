@@ -119,7 +119,7 @@ Once you know the cloud (read the cloud-specific file AWS.md/AZURE.md/GCP.md), v
 - Network: VNet/VPC injection + no public IP (Secure Cluster Connectivity) as the default
 - Metastore: self-managed with own storage (never rely on auto-provisioned/vending-machine metastore)
 - Service principals for CI/CD: create per-env if multi-environment
-- **Terraform only.** All persistent resources and settings go through Terraform. That includes workspaces, metastore assignments, UC catalogs and external locations, their bindings (including workspace bindings), bucket and storage policies, SQL warehouses, cluster policies, secret scopes, IP access lists, and workspace settings such as `enableIpAccessLists`. CLI and REST API calls are for reads (`list`, `get`, status checks), for verification runs, and for short-lived verification objects that are cleaned up under `deployment-verification`. A persistent object created outside Terraform is a defect. If something cannot be done in Terraform, say so in the plan, get explicit approval for the manual step, and record it in the handover so it can be imported or reconciled later.
+- **Terraform only.** All persistent resources and settings go through Terraform. That includes workspaces, metastore assignments, UC catalogs and external locations, their bindings (including workspace bindings), bucket and storage policies, SQL warehouses, cluster policies, secret scopes, IP access lists, and workspace settings such as `enableIpAccessLists`. CLI and REST API calls are for reads (`list`, `get`, status checks), for verification runs, and for short-lived verification objects that are cleaned up under `deployment-verification`. A persistent object created outside Terraform is a defect. If something cannot be done in Terraform, say so in the plan, get explicit approval for the manual step, and record it in the handover so it can be imported or reconciled later. The one carve-out is the "UC via SDK/API (No Terraform)" workflow in `unity-catalog-setup/SKILL.md`: it is only for customers who do not use Terraform, by explicit customer choice, stated in the plan. It does not extend to any other resource.
 - See `unity-catalog-setup` skill (especially the cloud-specific file) for detailed storage patterns, external location hygiene, and role assignments
 
 ## Security Pre-checks
@@ -376,7 +376,7 @@ Verification is defined in `deployment-verification/SKILL.md`. Follow that skill
 - The cleanup list is part of the same approved change set, so the customer approves creation and removal together.
 - Run verification while the deployer's IP is still allowed. Do not remove a temporary IP access list entry before verification is finished (see `workspace-config/SKILL.md`, IP access lists).
 - Recorded skips are allowed only as `SKIPPED-WITH-REASON` as defined in `deployment-verification`. Report the run as "verified with skips" when any path is skipped.
-- Open item: on AWS, serverless job submission may require the multi-task `tasks` array with `environment_key` rather than a single `notebook_task`. `deployment-verification` Path 3 uses the single-task form. Confirm on the first AWS run and update Path 3 in `deployment-verification` to match.
+- Serverless notebook task on AWS: `deployment-verification` Path 3 uses a single-task `notebook_task` with no cluster, which the Terraform provider docs define as serverless compute. It is not yet confirmed by a live AWS run. If an AWS run rejects that shape, use the fallback noted in Path 3.
 
 ## Error Handling
 
