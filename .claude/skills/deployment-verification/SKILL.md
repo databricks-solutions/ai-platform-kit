@@ -29,6 +29,43 @@ Verification is **mandatory** (never skip it), but the verification itself creat
 
 "Mandatory" means you must not declare a deployment done without running verification — it does not mean skipping this approval. It is the default for interactive use; auto-approve / headless mode is the customer's choice and responsibility (see SECURITY.md).
 
+## Verification objects are Terraform-only: the `verify` layer
+
+**Never create notebooks, folders, jobs, pipelines, clusters or warehouses with the CLI or API** (`databricks workspace mkdirs` / `import`, `databricks api post` / `put`, `POST /api/2.0/pipelines`, `pipelines create`, `jobs create`). Every verify object lives in a separate `verify/` Terraform layer (own state, same workspace provider), and is destroyed with that layer. Triggering a run (`databricks jobs run-now`) and reading its output is fine: runs are not persistent resources.
+
+```hcl
+# verify/main.tf -- one layer, applied after the deployment, destroyed after the check
+resource "databricks_notebook" "verify" {
+  path           = "/Shared/verify/verify_notebook"   # parent folder is created by the provider
+  language       = "PYTHON"
+  content_base64 = base64encode(file("${path.module}/verify_notebook.py"))  # or inline heredoc
+}
+
+resource "databricks_job" "verify" {
+  name = "verify-notebook"
+  task {
+    task_key      = "verify"
+    notebook_task { notebook_path = databricks_notebook.verify.path }
+    # serverless: no cluster spec | classic: existing_cluster_id = databricks_cluster.verify_classic.id
+  }
+}
+
+# Optional, only if the deployment must prove pipelines work:
+resource "databricks_pipeline" "verify" {
+  name       = "verify-pipeline"
+  catalog    = var.catalog
+  schema     = var.schema
+  serverless = true
+  library { notebook { path = databricks_notebook.verify_pipeline.path } }  # second databricks_notebook, same layer
+}
+```
+
+```bash
+cd verify && terraform apply                       # inside the approved change set
+databricks jobs run-now <job-id> --profile "$WS_PROFILE"   # read output as in Path 3
+terraform destroy                                  # whole layer; then run the final check below
+```
+
 ## Why this is its own skill
 
 Deployment verification is the most-skipped step in every platform stress test. Agents reach for the cheapest path (serverless SQL) because it's the fastest and the cluster cold-start warning in `workspace-config` discourages classic. Result: skill gaps that only surface on classic clusters never get caught until a real customer hits them in prod. **This skill exists to make verification impossible to forget and impossible to half-do.**
@@ -80,6 +117,8 @@ resource "databricks_cluster" "verify_classic" {
   # doesn't have NVMe instance store (most non-d-series). Without this, cluster
   # creation fails with "Cluster requires at least one EBS volume".
   aws_attributes {
+    availability     = "ON_DEMAND"   # a spot driver was reclaimed mid-verification
+    first_on_demand  = 1
     ebs_volume_count = 1
     ebs_volume_size  = 100
     ebs_volume_type  = "GENERAL_PURPOSE_SSD"
@@ -266,7 +305,7 @@ Run verification while the deployer's IP is still allowed. If the deployer IP is
 
 **What to save (in the deployment dir):**
 
-- `verification.tf` — the three resources defined above (cluster, warehouse, notebook+job)
+- `verify/` — the Terraform layer with the resources defined above (cluster, warehouse, notebook+job, optional pipeline)
 - `verification.log` — output of each SQL statement, exit codes, durations
 - `verification.json` — structured pass/fail per path:
   ```json
@@ -362,16 +401,13 @@ Cleanup is **REQUIRED**. Verification is not finished until every verify object 
 
 Clean up **only the verify-* resources this run created** (never anything else). Two methods, in order of preference:
 
-1. **Terraform destroy** of the verify resources (they are in `verification.tf`, so they are in state):
+1. **`terraform destroy` of the `verify` layer** (every verify object is in its state):
 
 ```bash
-terraform destroy -target=databricks_cluster.verify_classic
-terraform destroy -target=databricks_sql_endpoint.verify_serverless
-terraform destroy -target=databricks_job.verify_notebook
-terraform destroy -target=databricks_notebook.verify_notebook
+cd verify && terraform destroy
 ```
 
-2. **Explicit deletes in the same session** for verify objects that are not in state (for example, a run that was interrupted, or objects created outside `verification.tf`). Delete the cluster, warehouse, job, or notebook by ID and record each ID:
+2. **Explicit deletes in the same session** for verify objects that are not in state (for example, a run that was interrupted before state was written). Deleting a leftover is cleanup, not a workaround for creating objects outside Terraform. Delete the cluster, warehouse, job, or notebook by ID and record each ID:
 
 ```bash
 databricks clusters delete --cluster-id "$CID" --profile "$WS_PROFILE"
@@ -386,9 +422,16 @@ databricks workspace delete /Shared/verify_notebook --profile "$WS_PROFILE"
 databricks clusters list --profile "$WS_PROFILE" --output json | jq -r '.[] | select(.cluster_name | startswith("verify-")) | .cluster_id'
 databricks warehouses list --profile "$WS_PROFILE" --output json | jq -r '.[] | select(.name | startswith("verify-")) | .id'
 databricks jobs list --profile "$WS_PROFILE" --output json | jq -r '.[] | select(.settings.name | startswith("verify-")) | .job_id'
-databricks workspace list /Shared --profile "$WS_PROFILE" | grep -w verify_notebook
+databricks pipelines list-pipelines --profile "$WS_PROFILE" --output json | jq -r '.[] | select(.name | startswith("verify-")) | .pipeline_id'
+databricks workspace list /Shared --profile "$WS_PROFILE" | grep -w verify   # notebooks AND empty parent folders
 # Tables: SHOW TABLES IN <catalog>.<schema> LIKE 'verify_*' via the Statement Execution API (one statement per call).
 ```
+
+Also check what the verify objects created as a side effect:
+- **Pipeline clusters:** in `clusters list`, any cluster with `cluster_source` `PIPELINE` or `PIPELINE_MAINTENANCE` for the verify pipeline must be gone.
+- **Materialized views / streaming tables** a pipeline wrote: `SHOW VIEWS` / `SHOW TABLES` in the target schema must not list them.
+- **Empty parent folders** (for example `/Shared/verify`) must be removed; a destroyed notebook can leave its folder behind.
+- **Test service principals:** account-level SPs are only deactivated on destroy unless `disable_as_user_deletion = false`. Confirm with `databricks account service-principals list` (and the workspace list) that none remain, active or inactive.
 
 Report the final check result and the list of removed IDs to the customer, and record them in `verification.json` under `cleanup`.
 
