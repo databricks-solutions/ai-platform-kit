@@ -136,7 +136,9 @@ GRANT USE_SCHEMA, SELECT ON SCHEMA dev.gold TO `data-analysts`;
 - **One storage credential per cloud identity.** Reuse the same credential across catalogs where the same IAM role / access connector / SA has access to all buckets.
 - **External locations: one per bucket/container.** Each maps to a single storage path.
 - **Use `CREATE CATALOG ... MANAGED LOCATION` (SQL)** -- NOT `storage_root` in the REST API. `MANAGED LOCATION` correctly ties the catalog to the external location path. `storage_root` bypasses the binding.
-- **Grant `account users` USE_CATALOG + USE_SCHEMA + SELECT** on each catalog for basic read access. Without this, catalogs do not appear in the UI even with `isolation_mode = OPEN`.
+- **Read access: grant only what the customer agreed.** A catalog does not appear in the UI for a principal without USE_CATALOG, even with `isolation_mode = OPEN`.
+  - Customer wants broad read access → grant `account users` USE_CATALOG + USE_SCHEMA + SELECT on each catalog.
+  - Group-only / least-privilege (the default for production) → grant these privileges only to the agreed groups. Do not grant `account users`.
 
 ## Post-UC Checklist
 

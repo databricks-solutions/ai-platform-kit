@@ -95,6 +95,10 @@ Create a single platform admin SP for infrastructure automation:
 
 Add this SP to the platform-admins group. It manages metastores, workspace config, and cross-environment operations.
 
+### Temporary and test principals: destroy only deactivates
+
+At account level, `databricks_service_principal` and `databricks_user` default to `disable_as_user_deletion = true`: `terraform destroy` only DEACTIVATES the principal, it stays in the account. For temporary or test principals set `disable_as_user_deletion = false`, and after destroy verify deletion with a list call (`databricks account service-principals list` / `databricks account users list`, filter by name). Report any principal still listed.
+
 ## Workflow: Workspace assignments
 
 Assign groups and users to specific workspaces with a permission level (USER or ADMIN).
@@ -103,7 +107,7 @@ Assign groups and users to specific workspaces with a permission level (USER or 
 - **Assign** a principal (group or user) with USER or ADMIN permission.
 - **Unassign** to revoke workspace access.
 
-On workspaces with identity federation enabled, `databricks_mws_permission_assignment` does not work — the API returns "APIs not available." Account-level groups are visible in workspaces automatically via identity federation — no explicit assignment needed. This affects Azure (always) and many newer AWS/GCP workspaces. Check if your workspace has identity federation enabled before adding permission assignment resources. If you get the error, simply remove them.
+`databricks_mws_permission_assignment` is the identity-federation (IF) API. It succeeds once the workspace has a `databricks_metastore_assignment` (verified in four stress-test trials). If it runs before that, it fails with "Permission assignment APIs are not available for this workspace". Fix: add `depends_on = [databricks_metastore_assignment.this]`. Do not remove the resource.
 
 ### Workspace entitlements (`databricks_entitlements`)
 
@@ -123,6 +127,7 @@ resource "databricks_entitlements" "data_engineers" {
 ```
 
 Rules:
+- **Built-in workspace `users` and `admins` groups:** do not manage their entitlements. On new identity-federated workspaces the API rejects it ("Entitlement modifications on the workspace-users and admins groups are not permitted"). Read them back for the handover; manage entitlements on account groups instead.
 - Set exactly ONE of `group_id`, `user_id`, or `service_principal_id` per resource.
 - `allow_cluster_create` defaults to false. Enable it only when the customer agreed to it; it is a cost lever, so it belongs in the agreed cost guardrails.
 - **Service principals used for automation:** set entitlements on the SP itself (`service_principal_id`) as well. The stress-test SP that inherited nothing from its USER-assigned group still hit the 403.
@@ -137,7 +142,7 @@ Rules:
 
 A 403 that names an entitlement means that principal is missing the entitlement. Fix it in the approved change set (see the approval gate above) and re-verify. Do not report the identity as working until the member test passes.
 
-**Identity-federated workspaces:** On an identity-federated workspace, account groups show up in the workspace automatically, and `databricks_mws_permission_assignment` is not available (see the note above). Set `databricks_entitlements` with the group's ID in the same way. This is verified against the provider docs only, not against an identity-federated workspace test. Confirm it on the target workspace. If the apply fails, report it to the customer and do not work around it silently.
+**Identity-federated workspaces:** Assign account groups with `databricks_mws_permission_assignment` (after the metastore assignment, see above), then set `databricks_entitlements` with the group's ID in the same way. If the apply fails, report it to the customer and do not work around it silently.
 
 ## Workflow: UC grants
 

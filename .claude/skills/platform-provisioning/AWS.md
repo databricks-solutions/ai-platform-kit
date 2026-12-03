@@ -171,10 +171,22 @@ How you grant your SP workspace admin depends on whether the workspace has Ident
 
 | Workspace state | What to use | Notes |
 |---|---|---|
-| **No metastore assigned (no IF)** | `databricks_mws_permission_assignment` Terraform resource | Standard SRA pattern. Resource succeeds. |
-| **Metastore assigned (IF enabled)** | Account admin role only | `databricks_mws_permission_assignment` returns "APIs not available" — REMOVE the resource. Account admin SPs auto-resolve as workspace admin via IF. |
+| **No metastore assigned yet** | Assign the metastore first | `databricks_mws_permission_assignment` fails here with "Permission assignment APIs are not available for this workspace". |
+| **Metastore assigned (IF enabled)** | `databricks_mws_permission_assignment` with `depends_on = [databricks_metastore_assignment.this]` | Succeeds (it is the IF API; verified in four trials). Account admin SPs also resolve as workspace admin via IF. |
 
-If you're not sure which state you'll be in mid-apply, use the SRA pattern: assign the metastore in the same plan, and skip explicit `mws_permission_assignment` (it will fail). The SRA's `aws/tf/main.tf` orders module dependencies so unity_catalog_metastore_assignment runs before workspace-level catalog operations precisely so IF is on by then.
+Keep the resource and order it after the metastore assignment in the same plan:
+
+```hcl
+resource "databricks_mws_permission_assignment" "admins" {
+  provider     = databricks.mws
+  workspace_id = databricks_mws_workspaces.this.workspace_id
+  principal_id = databricks_group.platform_admins.id
+  permissions  = ["ADMIN"]
+  depends_on   = [databricks_metastore_assignment.this]
+}
+```
+
+The SRA's `aws/tf/main.tf` orders module dependencies so unity_catalog_metastore_assignment runs before workspace-level operations precisely so IF is on by then.
 
 **GOTCHA: Azure SP credentials do NOT work on AWS.** Azure (`accounts.azuredatabricks.net`) and AWS (`accounts.cloud.databricks.com`) are completely separate account consoles with separate service principals. Verify which account-console host you're targeting before reusing creds.
 
@@ -221,7 +233,7 @@ If using KMS CMK for workspace encryption, the key policy must also grant EC2/EB
 
 A workspace becomes Identity-Federation-enabled the moment a `databricks_metastore_assignment` is applied to it (for accounts created after 2023-11-08, this is the default; older accounts must opt in via account console). IF flips two API behaviours:
 
-- `databricks_mws_permission_assignment` → returns `"Permission assignment APIs are not available for this workspace"` and FAILS the apply. Remove the resource. Account-admin SPs auto-resolve as workspace admin via IF.
+- `databricks_mws_permission_assignment` IS the identity-federation API. It succeeds once `databricks_metastore_assignment` exists (four stress-test trials). If it runs before the assignment, it fails with `"Permission assignment APIs are not available for this workspace"`. Fix: `depends_on = [databricks_metastore_assignment.this]`. Do NOT remove the resource. Account-admin SPs also resolve as workspace admin via IF.
 - Account-level groups (created via `databricks_group` w/ account-level provider) → auto-sync to the workspace's principal table; you can grant them workspace-level resources via `databricks_permissions`.
 
 The SRA `aws/tf/main.tf` orders modules so `unity_catalog_metastore_assignment` runs *before* any workspace-level catalog ops — this is intentional, so IF is on before workspace-level resources are touched.
@@ -239,9 +251,9 @@ resource "databricks_metastore_assignment" "this" {
 
 When you create an account-level group via Terraform and immediately try to grant it permissions on workspace-scoped resources (e.g. `databricks_permissions` on a SQL warehouse), the workspace ACL plane reports `"Principal does not exist"` for 5–10 minutes even though `databricks_grants` (the UC plane) sees the group instantly. **Fix:** either (a) grant via `databricks_grants` only and let the customer set workspace-resource perms in the UI later, or (b) add a `time_sleep` of 5–10 min between group creation and `databricks_permissions`, or (c) split into two `terraform apply` runs.
 
-### Account SDK `workspace_assignment.update` only works on non-IF workspaces
+### Account SDK `workspace_assignment.update` needs the metastore assignment first
 
-If you find yourself outside the SRA happy-path and need to grant workspace ADMIN to an SP imperatively (e.g. recovering a workspace whose Terraform state is lost), the `ac.workspace_assignment.update(workspace_id, principal_id, [WorkspacePermission.ADMIN])` Python SDK call is the documented escape hatch. **Important caveat from real-world use:** this call returns `"Permission assignment APIs are not available"` on IF-enabled workspaces, same as the Terraform resource. Use it only on workspaces without a metastore assignment yet. For IF-enabled workspaces, the only paths are: (i) make the SP an Account Admin (then it implicitly has workspace admin everywhere), or (ii) browser-based `databricks auth login --host <ws-url>` for U2M.
+If you find yourself outside the SRA happy-path and need to grant workspace ADMIN to an SP imperatively (e.g. recovering a workspace whose Terraform state is lost), the `ac.workspace_assignment.update(workspace_id, principal_id, [WorkspacePermission.ADMIN])` Python SDK call is the documented escape hatch. It uses the same permission-assignment API as the Terraform resource, so it needs the metastore assignment to exist first; before that it returns `"Permission assignment APIs are not available"`. Other paths: (i) make the SP an Account Admin (then it implicitly has workspace admin everywhere), or (ii) browser-based `databricks auth login --host <ws-url>` for U2M.
 
 ### IAM cross-account policy is missing `ec2:DescribeVpcAttribute`
 
@@ -279,7 +291,7 @@ AWS STS session tokens (from SSO or AssumeRole) expire after 1-12 hours dependin
 
 ### SP workspace permissions for classic clusters
 
-If your deployer SP is *not* an Account Admin, you must explicitly grant it workspace ADMIN before it can execute Spark commands on classic clusters. Use `databricks_mws_permission_assignment` (non-IF workspace) or rely on auto-IF-sync (IF-enabled workspace, account admin SP). The raw API call `PUT /api/2.0/accounts/{id}/workspaces/{ws_id}/permissionassignments/principals/{sp_id}` with `["ADMIN"]` is the underlying primitive. Without admin, the SP can create clusters but may not execute commands on them. **The canonical pattern (Account Admin SP, see Authentication section) sidesteps this entirely.**
+If your deployer SP is *not* an Account Admin, you must explicitly grant it workspace ADMIN before it can execute Spark commands on classic clusters. Use `databricks_mws_permission_assignment` with `depends_on` the metastore assignment, or rely on IF (account admin SP). The raw API call `PUT /api/2.0/accounts/{id}/workspaces/{ws_id}/permissionassignments/principals/{sp_id}` with `["ADMIN"]` is the underlying primitive. Without admin, the SP can create clusters but may not execute commands on them. **The canonical pattern (Account Admin SP, see Authentication section) sidesteps this entirely.**
 
 ### Classic clusters need at least 1 worker for reliable testing
 
