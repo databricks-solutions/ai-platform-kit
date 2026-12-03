@@ -54,6 +54,7 @@ Ask these questions before deploying. Use plain language — the customer may no
 **1. Cloud and region**
 > "Which cloud are you on (Azure / AWS / GCP) and what region should the workspace go in?"
 - Check the requested region against the supported-region list before confirming it. GCP: the "Supported GCP regions" section in `GCP.md` (e.g. europe-west4 is NOT supported). AWS: the supported-region notes in `AWS.md`. If the region is unsupported, say so and offer the nearest supported option. Do not write HCL for an unsupported region.
+- Then ask about residency: "Must the data stay in this region or country?" If yes, record it as a requirement. It also rules out cross-region replication: on Azure use LRS/ZRS storage, not GRS/RA-GRS (they copy to the paired region); on GCS use a regional bucket, not multi/dual-region; on S3 add no cross-region replication. Say this in the plan.
 
 **2. New or existing Databricks account?**
 > "Do you already have a Databricks account, or do we need to set one up from scratch?"
@@ -72,7 +73,7 @@ Ask these questions before deploying. Use plain language — the customer may no
 > "What's the expected monthly spend or budget for this workspace? Do you want guardrails on compute — for example, a cap on cluster size, auto-termination on idle clusters, warehouse sizing and auto-stop, and budget tags so usage can be attributed to a cost center?"
 - Record the answer as agreed requirements (see the pre-handover check in Step 6).
 - Default guardrails to propose if the customer has no preference: cluster policy with max_workers cap and autotermination_minutes; SQL warehouses with auto_stop_mins set (not 0); `custom_tags` on compute and warehouses; a budget policy (`databricks_budget_policy`, account-level) if they want usage attributed to a budget.
-- Budget policies need the account **Billing admin** role on the deployer in addition to account admin. Without it the apply fails with "missing CreateBudgetPolicyPermission". Check before planning one.
+- Budget policies need the account **Billing admin** role on the deployer in addition to account admin. Without it the apply fails with "missing CreateBudgetPolicyPermission". Check before planning one. Granting it is a prerequisite, not part of the deployment: an account admin grants it in the account console. Never grant it with `databricks account access-control update-rule-set` or another CLI/API call. In Terraform, `databricks_access_control_rule_set` on `accounts/<account_id>/ruleSets/default` is authoritative: it replaces every existing grant in that rule set, so use it only when Terraform already owns that rule set.
 - `databricks_budget` `filter` is immutable: changing it forces a replace (the budget and its alert history are recreated). Get the filter agreed before the first apply.
 - Do not guess a dollar figure. If they give no budget, record "no budget given" and say so in the handover.
 
@@ -482,7 +483,7 @@ Submit all 3 as one-time job runs (`POST /api/2.1/jobs/runs/submit`), poll for c
 | `Authentication failed` on workspace token creation (AWS) | U2M auth cannot create PATs via MWS API | Remove `token {}` block, use profile-based workspace auth |
 | `invalid_client` on Databricks OAuth (AWS) | SP secret obfuscated (`dose` prefix) or expired | Use U2M auth (`databricks auth login`) or original non-obfuscated SP secret |
 | `Permission assignment APIs are not available for this workspace` | `databricks_mws_permission_assignment` ran before the workspace had a metastore (it is the identity-federation API) | Add `depends_on = [databricks_metastore_assignment.this]` and re-apply. Do not remove the resource |
-| `missing CreateBudgetPolicyPermission` on `databricks_budget_policy` | Deployer is account admin but not Billing admin | Ask the customer to grant the account Billing admin role, then re-apply |
+| `missing CreateBudgetPolicyPermission` on `databricks_budget_policy` | Deployer is account admin but not Billing admin | An account admin grants Billing admin in the account console (not the CLI), then re-apply |
 | `databricks_budget` plan shows replace | `filter` is immutable | Expected: a filter change recreates the budget. Confirm with the customer before applying |
 | Terraform state lock (`Error acquiring the state lock`) | Concurrent terraform process or stale lock | Wait for other process, or delete `.terraform.tfstate.lock.info` if stale |
 
