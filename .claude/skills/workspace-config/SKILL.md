@@ -132,7 +132,10 @@ resource "databricks_cluster_policy" "uc_baseline" {
     "autotermination_minutes" = { type = "range", minValue = 10, maxValue = 60, defaultValue = 30 }
   })
 }
-resource "databricks_system_schema" "access" { schema = "access" }  # audit/lineage system tables
+# system.access: on new metastores it is already enabled and Databricks-MANAGED, and declaring
+# databricks_system_schema "access" then fails ("Root object was present, but now absent").
+# Read it first: databricks system-schemas list <metastore_id>. Declare the resource only if
+# the state is AVAILABLE (not enabled yet).
 
 # Azure only: ship workspace diagnostic logs (Premium tier)
 resource "azurerm_monitor_diagnostic_setting" "dbx" {
