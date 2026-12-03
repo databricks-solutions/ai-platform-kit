@@ -73,6 +73,25 @@ Rules:
 
 Approval gate: creating a policy, binding a workspace, and changing enforcement from DRY_RUN to ENFORCED are all remote mutations. List each one in the change set. An ENFORCED policy can break serverless jobs that reach destinations you did not list, so get explicit approval for that step on its own.
 
+## Classic compute egress (the network policy does not cover it)
+
+A serverless network policy restricts **serverless only**. Classic clusters in the customer VNet/VPC egress through the customer's own routes, NAT, and firewall. A `RESTRICTED_ACCESS` policy next to a NAT gateway or a `0.0.0.0/0` route to the internet leaves classic egress open (seen in stress testing on Azure and GCP: `egress_restricted` failed).
+
+When the customer agrees to restrict egress:
+
+- **Restrict both.** Serverless with a network policy (above), classic with the per-cloud pattern: AZURE.md, GCP.md, AWS.md ("Classic compute egress").
+- **Or say so plainly.** If you only restrict serverless, tell the customer "serverless egress is restricted, classic egress is not." Record the requirement as **not met** unless the customer explicitly accepts that scope.
+- **Route, firewall, and NAT changes are remote mutations.** List them in the approval-gate change set. A wrong deny can stop clusters from starting, so apply the allows before the deny.
+- **Verify on both planes.** From a classic cluster AND from serverless (notebook or SQL warehouse), call a host that is not allowlisted, for example `curl -sS -m 10 https://example.com` (classic, `%sh`) or the equivalent Python request on serverless. It must fail on both. Then start a fresh classic cluster and run `SELECT 1` to confirm the allowlist still covers Databricks traffic.
+
+## Network logging default
+
+Turn on flow logs on the workspace network by default. Flow logs are cheap, they show what got blocked, and stress tests found them missing on most GCP and AWS deployments.
+
+- **Azure** -- VNet flow logs to a storage account (Network Watcher). Customer choice of retention.
+- **GCP** -- `log_config` on the workspace subnet. See GCP.md ("Network logging default").
+- **AWS** -- `aws_flow_log` on the workspace VPC to S3 or CloudWatch. See AWS.md ("Network logging default").
+
 ## NCC private endpoint rules (Terraform resources)
 
 - `databricks_mws_network_connectivity_config` -- account-level. `name` must match `^[0-9a-zA-Z-_]{3,30}$`. `region` is immutable, and only workspaces in the same region can reference the NCC. Changing either field forces a new resource.

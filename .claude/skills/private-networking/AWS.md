@@ -151,6 +151,31 @@ resource "databricks_workspace_network_option" "this" {
 
 `databricks_workspace_network_option` is update-only in the provider docs. Terraform's first apply moves an existing workspace onto the policy; plan it as an update, not a create. The provider also supports importing it (Terraform 1.5+, `id` = `workspace_id`).
 
+## Classic compute egress (firewall or proxy, not a bare NAT)
+
+A NAT gateway route (`0.0.0.0/0` to NAT) is open egress, and the default workspace SG allows TCP 443 to `0.0.0.0/0`. A serverless network policy does not change that. To restrict classic egress, follow the Databricks data exfiltration protection pattern:
+
+- **Route `0.0.0.0/0` from the workspace subnets to a firewall or proxy** (AWS Network Firewall, or a third-party appliance behind Gateway Load Balancer), not straight to the NAT. Allowlist by domain name: the Databricks control plane, SCC relay, and regional endpoints from the IP/domain-by-region page, plus approved repos (PyPI, Maven) if the customer needs them.
+- **AWS service traffic through VPC endpoints:** S3 gateway endpoint, STS and Kinesis interface endpoints, with endpoint policies scoped to the customer's buckets and roles. With back-end PrivateLink, control plane and relay traffic also stay off the firewall.
+- **SG egress limited to the documented ports:** all TCP/UDP within the workspace SG, and TCP 443, 3306 (legacy HMS only), 6666 (PrivateLink only), 8443-8451, plus 53 only with custom DNS, 2443 only with the compliance security profile, 5432 only with Lakebase. Do not open other ports. The firewall, not the SG, enforces destinations.
+- Same approval gate and order: firewall rules first, then the route change. Verify on both planes (SKILL.md, "Classic compute egress").
+
+Docs: https://docs.databricks.com/aws/en/security/network/classic/customer-managed-vpc (security groups, "Configure a firewall and outbound access"), https://docs.databricks.com/aws/en/security/network/data-exfiltration-protection/architecture
+
+## Network logging default
+
+Enable VPC flow logs on the workspace VPC (stress tests found no `aws_flow_log` on most trials). S3 is the cheap default; use CloudWatch (`log_destination_type = "cloud-watch-logs"` plus `iam_role_arn`) if the customer alerts on it there.
+
+```hcl
+resource "aws_flow_log" "workspace_vpc" {
+  vpc_id                   = aws_vpc.workspace.id
+  traffic_type             = "ALL"                         # REJECT-only if cost matters
+  log_destination_type     = "s3"
+  log_destination          = aws_s3_bucket.flow_logs.arn   # dedicated bucket, not the workspace root bucket
+  max_aggregation_interval = 60
+}
+```
+
 ## AWS networking gotchas
 
 - **`private_dns_enabled = true` is mandatory on both VPC endpoints.** Without it, cluster nodes resolve the control plane to public IPs, traffic exits the VPC, and clusters fail to start or experience intermittent connectivity issues.
