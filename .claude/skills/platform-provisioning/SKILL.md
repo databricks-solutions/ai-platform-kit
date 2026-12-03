@@ -74,7 +74,7 @@ Ask these questions before deploying. Use plain language — the customer may no
 - Record the answer as agreed requirements (see the pre-handover check in Step 6).
 - Default guardrails to propose if the customer has no preference: cluster policy with max_workers cap and autotermination_minutes; SQL warehouses with auto_stop_mins set (not 0); `custom_tags` on compute and warehouses; a budget policy (`databricks_budget_policy`, account-level) if they want usage attributed to a budget.
 - Budget policies need the account **Billing admin** role on the deployer in addition to account admin. Without it the apply fails with "missing CreateBudgetPolicyPermission". Check before planning one. Granting it is a prerequisite, not part of the deployment: an account admin grants it in the account console. Never grant it with `databricks account access-control update-rule-set` or another CLI/API call. In Terraform, `databricks_access_control_rule_set` on `accounts/<account_id>/ruleSets/default` is authoritative: it replaces every existing grant in that rule set, so use it only when Terraform already owns that rule set.
-- `databricks_budget` `filter` is immutable: changing it forces a replace (the budget and its alert history are recreated). Get the filter agreed before the first apply.
+- `databricks_budget` `filter` is immutable, but the provider plans a change as an in-place update that the API rejects ("Budget filter cannot be changed"). Apply a filter change with `terraform apply -replace=databricks_budget.<name>`; it recreates the budget and its alert history. Get the filter agreed before the first apply.
 - Do not guess a dollar figure. If they give no budget, record "no budget given" and say so in the handover.
 
 **Round 2: Security and networking** (ask for production; skip or use defaults for POC)
@@ -484,7 +484,7 @@ Submit all 3 as one-time job runs (`POST /api/2.1/jobs/runs/submit`), poll for c
 | `invalid_client` on Databricks OAuth (AWS) | SP secret obfuscated (`dose` prefix) or expired | Use U2M auth (`databricks auth login`) or original non-obfuscated SP secret |
 | `Permission assignment APIs are not available for this workspace` | `databricks_mws_permission_assignment` ran before the workspace had a metastore (it is the identity-federation API) | Add `depends_on = [databricks_metastore_assignment.this]` and re-apply. Do not remove the resource |
 | `missing CreateBudgetPolicyPermission` on `databricks_budget_policy` | Deployer is account admin but not Billing admin | An account admin grants Billing admin in the account console (not the CLI), then re-apply |
-| `databricks_budget` plan shows replace | `filter` is immutable | Expected: a filter change recreates the budget. Confirm with the customer before applying |
+| `Budget filter cannot be changed` on apply | `filter` is immutable; the provider planned an in-place update | Re-apply with `-replace=databricks_budget.<name>` after the customer confirms the budget is recreated |
 | Terraform state lock (`Error acquiring the state lock`) | Concurrent terraform process or stale lock | Wait for other process, or delete `.terraform.tfstate.lock.info` if stale |
 
 ## Cross-links

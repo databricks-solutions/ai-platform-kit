@@ -169,4 +169,4 @@ Private Access Settings (PAS) cannot be modified after creation. To change `publ
 
 ## Budget policy needs Billing admin; budget filter is immutable
 
-`databricks_budget_policy` fails with `missing CreateBudgetPolicyPermission` unless the deployer has the account **Billing admin** role as well as account admin. `databricks_budget` `filter` cannot be updated in place: a change forces replace. Agree the filter before the first apply.
+`databricks_budget_policy` fails with `missing CreateBudgetPolicyPermission` unless the deployer has the account **Billing admin** role as well as account admin. `databricks_budget` `filter` cannot be updated in place: a change (the provider plans it in place and the API rejects it; use `-replace`) forces replace. Agree the filter before the first apply.
