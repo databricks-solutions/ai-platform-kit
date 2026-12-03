@@ -43,6 +43,8 @@ abfss://prod@st<prefix>catalogprod.dfs.core.windows.net/
 
 Read this whenever the customer asked for no public network access, private storage, or customer-managed keys. These settings are REQUIRED before handover (see the rule in `SKILL.md` under Opinionated Defaults). Build them into the same approved deployment and list every one of them in the approval-gate change set. A staged ordering inside that deployment is covered under "Ordering gotchas" below. Do not hand over a public storage account. Deferring any of these settings needs an explicit customer decision, recorded in the handover.
 
+**Scope: the requirement covers the UC storage account AND the workspace's own DBFS root storage account (`dbstorage...` in the managed RG).** The workspace side (`default_storage_firewall_enabled`, DBFS root CMK, managed-disk CMK) is in `platform-provisioning/AZURE.md`, "Workspace storage is in scope". Do both.
+
 **1. Disable public access and shared keys on the account**
 
 ```hcl
@@ -227,6 +229,8 @@ resource "azurerm_databricks_workspace_root_dbfs_customer_managed_key" "this" {
 
 - `key_vault_id` on this resource is only needed when the Key Vault is in a different subscription from the workspace.
 - Apply order matters: the workspace is created first (that is where `storage_account_identity` comes from), then the access policy, then the DBFS key resource. If the identity is not yet populated on the first pass, use a second apply.
+
+**Read-back:** run `az storage account show -g <rg> -n <account> --query "{public:publicNetworkAccess, default:networkRuleSet.defaultAction, keySource:encryption.keySource}"` on BOTH the UC account and the workspace `dbstorage...` account in the managed RG. Expect `Disabled`/`Deny` and, with CMK, `Microsoft.Keyvault`.
 
 **6. Ordering gotchas (read before applying)**
 

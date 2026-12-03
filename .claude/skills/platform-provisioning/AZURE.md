@@ -91,6 +91,57 @@ provider "databricks" {
 
 **GOTCHA: Always set `auth_type = "azure-cli"` explicitly.** Without it, the provider may pick up OAuth M2M credentials from `~/.databrickscfg` DEFAULT profile, causing auth failures or targeting the wrong account.
 
+## Workspace storage is in scope for "no public storage" and CMK
+
+The workspace has its own storage account (`dbstorage...`, the DBFS root, in the managed resource group). Hardening only the UC storage account does NOT satisfy the requirement.
+
+- **"No public storage access" agreed:** set `default_storage_firewall_enabled = true` and `access_connector_id` on `azurerm_databricks_workspace`. Requires VNet injection, `no_public_ip = true`, premium, and an access connector OUTSIDE the managed RG. Add `dfs` and `blob` private endpoints to the workspace storage account on a separate `/28` PE subnet (not the two Databricks subnets), plus the matching private DNS zones (reuse the zones if UC storage already created them). Serverless reaches it through the Databricks-managed network security perimeter, or an NCC private endpoint rule.
+- **"Own keys / CMK" agreed:** DBFS root CMK AND managed-disk CMK are both mandatory, not optional. Add managed-services CMK too when the customer asked for CMK on notebooks/artifacts.
+- If any workspace storage stays out of scope, tell the customer explicitly which one and why, get their decision, and record it in the handover. Never drop it silently.
+
+```hcl
+resource "azurerm_databricks_workspace" "this" {
+  # ...sku = "premium", VNet injection, no_public_ip = true...
+  default_storage_firewall_enabled                    = true
+  access_connector_id                                 = azurerm_databricks_access_connector.this.id  # not in the managed RG
+  customer_managed_key_enabled                        = true    # DBFS root CMK, see unity-catalog-setup/AZURE.md step 5
+  managed_disk_cmk_key_vault_key_id                   = azurerm_key_vault_key.disk.id
+  managed_disk_cmk_rotation_to_latest_version_enabled = true
+  custom_parameters {
+    # ...subnets, virtual_network_id...
+    storage_account_name = "dbstorage${var.prefix}"   # fixed name so the PEs below can target it
+  }
+}
+
+resource "azurerm_private_endpoint" "dbfs" {
+  for_each            = toset(["dfs", "blob"])
+  name                = "${var.prefix}-dbfs-${each.key}-pe"
+  resource_group_name = var.resource_group_name       # not the managed RG
+  location            = var.location
+  subnet_id           = azurerm_subnet.pe.id          # separate /28
+  private_service_connection {
+    name                           = "${var.prefix}-dbfs-${each.key}"
+    private_connection_resource_id = "${azurerm_databricks_workspace.this.managed_resource_group_id}/providers/Microsoft.Storage/storageAccounts/dbstorage${var.prefix}"
+    subresource_names              = [each.key]
+    is_manual_connection           = false
+  }
+  private_dns_zone_group {
+    name                 = each.key
+    private_dns_zone_ids = [azurerm_private_dns_zone.storage[each.key].id]
+  }
+}
+```
+
+Then grant the DES identity on the Key Vault (see "CMK for managed disks" below) and add the DBFS root key resources from `unity-catalog-setup/AZURE.md` step 5. Enabling the firewall on an existing workspace deletes the access connector in the managed RG; remap any external locations that used it first.
+
+**Read-back before handover (both accounts, the UC account AND the `dbstorage...` account in the managed RG):**
+
+```bash
+az storage account show -g <rg> -n <account> --query "{public:publicNetworkAccess, default:networkRuleSet.defaultAction, keySource:encryption.keySource}"
+```
+
+Expect `public = Disabled` (or `default = Deny`) and, when CMK was agreed, `keySource = Microsoft.Keyvault`. Also check `az databricks workspace show -g <rg> -n <ws> --query "{fw:defaultStorageFirewall, disk:encryption.entities.managedDisk.keySource}"` returns `Enabled` and `Microsoft.Keyvault`. Any `Enabled`/`Allow`/`Microsoft.Storage` result is a failed requirement, not a note.
+
 ## Gotchas
 
 ### Tenant mismatch
