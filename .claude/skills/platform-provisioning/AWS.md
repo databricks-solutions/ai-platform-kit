@@ -243,6 +243,30 @@ When you create an account-level group via Terraform and immediately try to gran
 
 If you find yourself outside the SRA happy-path and need to grant workspace ADMIN to an SP imperatively (e.g. recovering a workspace whose Terraform state is lost), the `ac.workspace_assignment.update(workspace_id, principal_id, [WorkspacePermission.ADMIN])` Python SDK call is the documented escape hatch. **Important caveat from real-world use:** this call returns `"Permission assignment APIs are not available"` on IF-enabled workspaces, same as the Terraform resource. Use it only on workspaces without a metastore assignment yet. For IF-enabled workspaces, the only paths are: (i) make the SP an Account Admin (then it implicitly has workspace admin everywhere), or (ii) browser-based `databricks auth login --host <ws-url>` for U2M.
 
+### IAM cross-account policy: use the scoped (restricted) policy, not `Resource "*"`
+
+The generic customer-managed-VPC policy grants `ec2:RunInstances` (and the other create/modify EC2 actions) on `Resource "*"`. Security review flags it. **Default:** generate the restricted policy, which scopes EC2 actions to the workspace VPC, its security group, the region and the account:
+
+```hcl
+data "databricks_aws_crossaccount_policy" "this" {
+  policy_type       = "restricted"            # customer-managed VPC with policy restrictions
+  aws_account_id    = var.aws_account_id
+  region            = var.region
+  vpc_id            = aws_vpc.this.id
+  security_group_id = aws_security_group.this.id
+}
+resource "aws_iam_role_policy" "cross_account" {
+  name   = "${var.prefix}-crossaccount-policy"
+  role   = aws_iam_role.cross_account.id
+  policy = data.databricks_aws_crossaccount_policy.this.json
+}
+```
+
+- With `security_group_id` set, the role/credential cannot be reused for another workspace; create one role + credential per workspace.
+- Hand-written alternative: copy SRA `aws/tf/credential.tf` verbatim (`Vendor=Databricks` tag conditions, region/account ARNs, AMI owner restriction, `AllowRunInstancesWithScopedResources` with `ec2:vpc` condition, SG rule changes limited to the workspace SG).
+- `policy_type = "customer"` (unscoped) only if the customer explicitly opts out; note it in the plan.
+- Sources: https://docs.databricks.com/aws/en/admin/account-settings-e2/credentials ("customer-managed VPC with custom policy restrictions"), https://registry.terraform.io/providers/databricks/databricks/latest/docs/data-sources/aws_crossaccount_policy, https://github.com/databricks/terraform-databricks-sra/blob/main/aws/tf/credential.tf
+
 ### IAM cross-account policy is missing `ec2:DescribeVpcAttribute`
 
 The cross-account IAM policy template circulating in older docs omits `ec2:DescribeVpcAttribute`. The Databricks network validator calls this action; without it, workspace creation fails with the misleading message `"DNS Support is not enabled for this VPC"` — even though DNS Support actually IS enabled on the VPC. **Fix:** include `ec2:DescribeVpcAttribute` alongside the rest of the `ec2:Describe*` actions in the role's policy. The SRA `aws/tf/credential.tf` includes it; older `aws-workspace-basic` template excerpts may not.
