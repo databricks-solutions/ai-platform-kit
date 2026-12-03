@@ -74,6 +74,22 @@ Not a rare race: on GCP a new workspace is bound **at creation** to the account'
 - The pure-Terraform gate (`time_sleep` + `data "databricks_current_metastore"` postcondition, with every workspace-level UC resource depending on it) → `../unity-catalog-setup/GCP.md`.
 - Never reassign with `databricks account metastore-assignments update`; never `-target` the assignment. Re-apply.
 
+## Do not pre-create the `db-<subnet-name>-ingress` firewall rule
+
+Databricks creates and owns a firewall rule with exactly this name when it launches a BYO VPC workspace. If Terraform pre-creates a rule with the same name, workspace launch fails with `compute.firewalls.update` errors. Name your own intra-subnet rule something else (e.g. `${var.prefix}-intra-subnet`, see `gcp-2-deploy.md`).
+
+Firewall names are **project-global**, not per region: two subnets with the same name in different regions of one project collide on the Databricks rule. Keep subnet names unique across regions.
+
+## Failed workspace launch leaves `databricks_mws_networks` "in use"
+
+After a failed workspace launch, the network configuration stays attached to the failed workspace and a retry errors with the network being `in use by another workspace`. Replace it together with the retry instead of reusing it:
+
+```bash
+terraform apply -replace=databricks_mws_networks.byovpc
+```
+
+(Use your own resource address.)
+
 ## GCS label-value character restrictions
 
 GCS bucket labels reject `@` and `.` characters. The pattern of `labels = { owner = var.customer_email }` fails at apply with no obvious explanation if the email contains `.` or `@`. Map emails to safe slugs:

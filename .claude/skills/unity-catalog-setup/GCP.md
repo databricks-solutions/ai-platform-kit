@@ -170,9 +170,13 @@ data "databricks_current_metastore" "this" {
   depends_on = [time_sleep.metastore_propagation]
   lifecycle {
     postcondition {
+      # self.id == null: when the read is DEFERRED to apply (fresh workspace, or any pending upstream change),
+      # Terraform plans metastore_info as a known-EMPTY list, so the comparison alone is false at plan and the
+      # plan fails. self.id is unknown at plan, which makes the whole || unknown, so Terraform defers the check
+      # to apply; at apply self.id is known (non-null) and the right-hand comparison is the real check.
       # try(): metastore_info is an EMPTY list while the workspace sees no metastore yet; a plain [0] index
       # errors with "Invalid index" instead of failing the postcondition cleanly
-      condition     = try(self.metastore_info[0].metastore_id, "") == databricks_metastore_assignment.this.metastore_id
+      condition     = self.id == null || try(self.metastore_info[0].metastore_id, "") == databricks_metastore_assignment.this.metastore_id
       error_message = "Workspace still bound to another metastore; wait a minute and re-apply (do NOT reassign via CLI)."
     }
   }
@@ -180,6 +184,16 @@ data "databricks_current_metastore" "this" {
 ```
 
 Then put `depends_on = [data.databricks_current_metastore.this]` on **every workspace-level UC resource**: `databricks_metastore_data_access`, `databricks_storage_credential`, `databricks_external_location`, `databricks_catalog`, `databricks_schema`, `databricks_grants`, `databricks_workspace_binding`.
+
+Why this form: a deferred read leaves `self.id` unknown at plan, so `unknown || <anything not true>` stays unknown and the postcondition is deferred instead of failing; once the read runs at apply, `self.id` is known and the metastore comparison decides. Do not drop the `self.id == null ||` guard, and do not "simplify" it to `&&` (a known-false right side makes `&&` false at plan).
+
+**If the gate still fails after >10 minutes** (seen once: the workspace kept auto-binding back to the default regional metastore), do NOT fix it with the CLI. Re-create the assignment and the wait together:
+
+```bash
+terraform apply \
+  -replace=databricks_metastore_assignment.this \
+  -replace=time_sleep.metastore_propagation
+```
 
 Rules:
 - **Never "fix" the binding with `databricks account metastore-assignments update` or a raw API call** — it drifts from state and the next apply fights it. Re-apply instead.

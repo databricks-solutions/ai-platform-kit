@@ -112,11 +112,20 @@ resource "google_compute_subnetwork" "ws" {
   ip_cidr_range = "10.10.0.0/23"
   private_ip_google_access = true
   # No secondary ranges: GCE-based compute uses the primary range only.
+
+  # VPC flow logs (off by default; enable for audit / network troubleshooting)
+  log_config {
+    aggregation_interval = "INTERVAL_5_SEC"
+    flow_sampling        = 0.5
+    metadata             = "INCLUDE_ALL_METADATA"
+  }
 }
 
 # Required: allow all traffic between nodes inside the workspace subnet.
+# Do NOT name this db-<subnet-name>-ingress: Databricks creates and owns that exact rule at launch,
+# and a pre-created one breaks workspace launch (compute.firewalls.update errors).
 resource "google_compute_firewall" "intra_subnet" {
-  name      = "db-${google_compute_subnetwork.ws.name}-ingress"
+  name      = "${var.prefix}-intra-subnet"
   project   = var.google_project
   network   = google_compute_network.ws.id
   direction = "INGRESS"
@@ -154,7 +163,8 @@ Pair with Cloud NAT + Cloud Router for outbound (since BYOVPC subnets have no au
 | /19 | ~4000 |
 
 - Private Google Access **MUST** be enabled on the subnet — without it, compute nodes cannot reach `googleapis.com` and bootstrap fails.
-- The `db-<subnet-name>-ingress` intra-subnet firewall rule above is required.
+- The intra-subnet firewall rule above is required. Name it anything **except** `db-<subnet-name>-ingress` (Databricks owns that name; see `gcp-3-gotchas.md`).
+- Firewall rule names are **project-global**, and Databricks derives its rule name from the subnet name, so subnet names must be unique across regions within the project.
 - **Existing GKE-era workspaces:** if their networks still declare pod/service ranges, it is safe to leave the ranges on the subnet, but remove `pod_ip_range_name` / `service_ip_range_name` from new `databricks_mws_networks` configs.
 
 ### 3. BYO VPC + PSC (no public endpoints)
