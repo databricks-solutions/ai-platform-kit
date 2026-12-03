@@ -51,12 +51,18 @@ resource "databricks_job" "verify" {
 }
 
 # Optional, only if the deployment must prove pipelines work:
+resource "databricks_notebook" "verify_pipeline" {
+  path           = "/Shared/verify/verify_pipeline"
+  language       = "SQL"
+  content_base64 = base64encode("CREATE OR REFRESH MATERIALIZED VIEW verify_mv AS SELECT 1 AS ok")
+}
+
 resource "databricks_pipeline" "verify" {
   name       = "verify-pipeline"
   catalog    = var.catalog
   schema     = var.schema
   serverless = true
-  library { notebook { path = databricks_notebook.verify_pipeline.path } }  # second databricks_notebook, same layer
+  library { notebook { path = databricks_notebook.verify_pipeline.path } }
 }
 ```
 
@@ -136,7 +142,7 @@ resource "databricks_cluster" "verify_classic" {
 
 **Expected timing:** 5–10 min cold-start on a fresh workspace at the recommended size, 10–15 min on the smaller-than-recommended sizes that often time out anyway. The skill warning about classic cold-start is REAL but it's not an excuse to skip the test — it's a reason to start the cluster early in your deploy and verify near the end.
 
-**SQL test (run via `databricks api post /api/2.0/sql/statements` against the cluster, OR notebook task on the cluster):**
+**SQL test (run as a notebook task of the `verify` job on the classic cluster; the Statement Execution API only targets SQL warehouses, so it cannot prove the classic path):**
 
 ```sql
 -- Replace catalog/schema with the catalog you just deployed
