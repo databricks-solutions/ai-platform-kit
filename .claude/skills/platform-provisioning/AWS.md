@@ -275,19 +275,9 @@ The cross-account IAM policy template circulating in older docs omits `ec2:Descr
 
 After updating an IAM trust policy via `null_resource` + AWS CLI (e.g. to add the storage credential's auto-generated UUID as the `sts:ExternalId`), `databricks_storage_credential.validate()` may return PASS while a subsequent `databricks_external_location` create still 403s with `"AWS IAM role does not have READ permissions"`. The skill text used to call this transient — the actual cause is that IAM trust update is eventually-consistent (typically 30–60s) and `validate()` succeeds before the external_location's deeper read check does. **Fix:** insert a `time_sleep { create_duration = "60s" }` between the trust update and the `external_location` resource, OR retry the apply once on 403.
 
-### Storage credential creation requires SP to own the metastore (or have CREATE_STORAGE_CREDENTIAL grant)
+### Storage credential creation requires the SP to have rights on the metastore
 
-When the deploy SP is *not* the metastore owner and *not* an account admin with implicit ownership, `databricks_storage_credential` creation fails with auth errors. The cleanest fix is to make the SP the metastore owner immediately after metastore creation:
-
-```python
-from databricks.sdk import AccountClient
-from databricks.sdk.service.catalog import UpdateAccountsMetastore
-ac = AccountClient(profile="<account-profile>")
-ac.metastores.update(metastore_id="<id>",
-    metastore_info=UpdateAccountsMetastore(owner="<sp-application-id>"))
-```
-
-Or, if you have an account admin SP from the canonical pattern above, no extra step is needed — account admins implicitly own metastores they create.
+When the deploy SP is *not* a metastore owner and *not* an account admin, `databricks_storage_credential` creation fails with auth errors. Don't make the SP the owner (the metastore owner must be an admin group, see `unity-catalog-setup/SKILL.md`). Instead put the SP in that admin group, or grant it `CREATE_STORAGE_CREDENTIAL` / `CREATE_EXTERNAL_LOCATION` on the metastore with `databricks_grants`. Both are Terraform changes. An account-admin SP (the canonical pattern above) needs neither.
 
 ### IAM propagation delay (cross-account role creation)
 
