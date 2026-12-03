@@ -155,17 +155,7 @@ Decision tree:
 
 ## Metastore owner when impersonation-created
 
-When you create the metastore via `auth_type = "google-id"` impersonation, the SA becomes the recorded owner — NOT your human user. If you then try to manage the metastore from a U2M-authenticated session, you'll hit `Permission denied: only metastore owner can perform this operation`. Two fixes:
-
-```bash
-# Option A: transfer ownership to a human / group
-databricks account metastores update <metastore-id> --json \
-  '{"metastore_info":{"owner":"account-admin@example.com"}}'
-
-# Option B: pre-create the human user as an account_admin and apply UC TF as that user
-```
-
-Option A is what you typically want — the SA created the resource as a side effect of automation; humans should own it day-2.
+When you create the metastore via `auth_type = "google-id"` impersonation, the SA becomes the recorded owner — NOT your human user. If you then try to manage the metastore from a U2M-authenticated session, you'll hit `Permission denied: only metastore owner can perform this operation`. Fix it in Terraform: set `owner` on `databricks_metastore` to the account-level admin group (with the SA and the human admins as members) and re-apply. Don't transfer ownership with the CLI.
 
 ## Explicit metastore privilege grants for the SA
 
