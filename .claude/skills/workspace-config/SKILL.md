@@ -107,6 +107,36 @@ Common settings:
 
 Get a setting to see its current value. Set a setting to change it. Some settings require workspace restart to take effect.
 
+## Audit logs and system tables
+
+Pick the destination before writing any Terraform. Audit logging is a day-2 remote mutation, so put it in the approval plan.
+
+| Destination | How | Cloud |
+|---|---|---|
+| **`system.access.audit` system table** | Query the table; no delivery resource. Public Preview. Dedicated-access compute needs DBR 15.4 LTS+, and the workspace needs serverless enabled. Offer it as the alternative whenever log delivery is blocked for the cloud. | All |
+| **Account log delivery** (`databricks_mws_log_delivery`) | Delivers JSON audit logs to a customer bucket (account-level provider). | AWS |
+| **Diagnostic settings** | Azure Monitor diagnostic settings on the workspace. Premium plan only, no account-level events; some services are only in the system table. Pick the log categories from the Azure Databricks audit-log doc. | Azure |
+
+**GCP rule:** `databricks_mws_log_delivery` fails with `Invalid CredentialsId` (the provider sends an empty `credentials_id`), so use `system.access.audit`. Do not work around it with an account API call or `terraform import` (see [`../platform-provisioning/gcp-3-gotchas.md`](../platform-provisioning/gcp-3-gotchas.md)). If enabling system schemas fails with `Global UC is disabled for EnableSystemSchema`, there is no system-table path either: escalate to Databricks and record audit logging as NOT MET in the handover.
+
+AWS delivery (verify argument names against your pinned provider version):
+
+```hcl
+resource "databricks_mws_log_delivery" "audit_logs" {
+  account_id               = var.databricks_account_id
+  credentials_id           = databricks_mws_credentials.log_writer.credentials_id                     # IAM role credential
+  storage_configuration_id = databricks_mws_storage_configurations.log_bucket.storage_configuration_id # bucket policy in place first
+  delivery_path_prefix     = "audit-logs"                                                            # no leading/trailing slash
+  config_name              = "Audit Logs"
+  log_type                 = "AUDIT_LOGS"
+  output_format            = "JSON"
+  # omit workspace_ids_filter to cover all workspaces, including future ones
+}
+```
+
+- **A configuration cannot be deleted**, only set to `status = "DISABLED"` (the only updatable field). Import is not supported.
+- **Max two enabled configurations** per account and per workspace. Disable the old one before creating a replacement.
+
 ## Baseline hardening
 
 Proposed at intake (platform-provisioning Q8b); apply it unless the customer opts out. Deploy the cluster policy even when a no-compute gate blocks clusters (policies create no compute). `disable_legacy_access` and a non-`hive_metastore` default namespace only when the workspace is UC-only (`var.uc_only`).

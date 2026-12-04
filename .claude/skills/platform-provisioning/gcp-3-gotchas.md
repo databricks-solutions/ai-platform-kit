@@ -131,6 +131,10 @@ provider "databricks" {
 ```
 Keep `google-id` on the account-level provider; switch only the workspace provider. Or transfer UC object ownership to the SA explicitly via the account API before workspace-level applies.
 
+## `databricks_mws_log_delivery` fails with `Invalid CredentialsId` on GCP
+
+The provider sends an empty `credentials_id`, and its docs describe only an AWS IAM role credential, so GCP log delivery through Terraform fails. Do NOT create a delivery configuration outside Terraform (account API call or `terraform import`): import is not supported, configurations cannot be deleted (only disabled), and at most two can be enabled, so a workaround leaves drift you cannot clear. Use `system.access.audit` instead, or escalate if system schemas cannot be enabled (see "Audit logs and system tables" in `../workspace-config/SKILL.md`).
+
 ## Cross-references
 
 - [`gcp-1-auth.md`](gcp-1-auth.md) — auth fundamentals
