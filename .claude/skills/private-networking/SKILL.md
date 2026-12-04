@@ -52,73 +52,91 @@ Once you know the customer's cloud, read the cloud-specific file for architectur
 
 ## Serverless egress control (account network policies)
 
-This is a different control from NCC. A **network policy** decides where serverless compute is allowed to send traffic on the internet and to cloud storage. **NCC** (below) decides how serverless reaches private targets. Use a network policy when the customer asks to restrict outbound traffic from serverless, allow only specific buckets, or block internet destinations.
+A **network policy** decides where serverless compute may send traffic (internet and cloud storage). **NCC** (below) decides how serverless reaches private targets. Use a network policy when the customer asks to restrict serverless outbound traffic, allow only specific buckets, or block internet destinations. Verify argument names against your pinned provider version.
 
-Terraform objects (all account-level, so use the account provider alias):
-
-| Resource | Purpose | Notes |
+| Resource (account-level provider) | Purpose | Notes |
 |---|---|---|
-| `databricks_account_network_policy` | Defines the policy: `network_policy_id`, `egress.network_access` (`restriction_mode`, allowed internet and storage destinations, `policy_enforcement`) | GA per provider docs. Verified against the provider reference. |
-| `databricks_workspace_network_option` | Binds a policy to a workspace: `workspace_id`, `network_policy_id` | Update-only. It cannot be created or deleted, and a workspace with no explicit assignment uses `default-policy`. |
+| `databricks_account_network_policy` | `network_policy_id`, `egress.network_access` (`restriction_mode`, allowed internet and storage destinations, `policy_enforcement`) | Nested objects use attribute syntax (`egress = { ... }`), not blocks. |
+| `databricks_workspace_network_option` | Binds a policy to a workspace: `workspace_id`, `network_policy_id` | Update-only. A workspace with no explicit binding uses `default-policy`. |
 
 Rules:
 
-- **`restriction_mode` is required** inside `network_access`. `FULL_ACCESS` is unrestricted. `RESTRICTED_ACCESS` allows only the listed destinations. Blocked internet destinations are enforced in both modes and take precedence over allows.
-- **Internet destinations** use `internet_destination_type = "DNS_NAME"` plus `destination` (an FQDN). Blocked destinations accept DNS_NAME only.
-- **Storage destinations are per-cloud and the fields differ.** Use the field set in the cloud file (AZURE.md, AWS.md, GCP.md). Never copy fields across clouds. The GCS shape is `bucket_name` plus `storage_destination_type` only. Sending `region` for GCS fails with `Invalid fields for GOOGLE_CLOUD_STORAGE: region. Only bucket_name, storage_destination_type are allowed.` (seen in stress testing).
-- **Always set `policy_enforcement` explicitly.** The provider docs say that when it is omitted the enforcement mode defaults to ENFORCED. Start with `enforcement_mode = "DRY_RUN"`, which logs would-be denials to `system.access.outbound_network` (`DRY_RUN_DENIAL`) without blocking traffic. Review those denials with the customer. Change to `"ENFORCED"` only after the customer approves. Changing enforcement or internet access mode may require restarting compute or redeploying workloads. `dry_run_mode_product_filter` can scope dry run to specific products (empty means all products).
-- **Propagation.** Workspace binding changes can take up to 24 hours to propagate.
-- **Account limits.** A shared account has hit "maximum of 200 network policies" (seen in stress testing; the limit is not in the provider docs, so re-check it on the account). Reuse one policy per egress profile rather than one per workspace. Give every policy a unique, prefixed `network_policy_id` and record which workspaces bind to it.
-- **Cleanup.** Rebind affected workspaces to `default-policy` (or the intended replacement) before destroying a policy. The rebind-before-destroy order is a precaution. Its exact requirement is not verified here.
+- **`restriction_mode` is required** inside `network_access`: `FULL_ACCESS` or `RESTRICTED_ACCESS` (only listed destinations). Blocked internet destinations (DNS_NAME only) are enforced in both modes and win over allows.
+- **Internet destinations** use `internet_destination_type = "DNS_NAME"` plus `destination` (an FQDN).
+- **Storage destinations differ per cloud.** Use the field set in the cloud file; never copy across clouds.
+- **Always set `policy_enforcement` explicitly.** Omitted means ENFORCED. Start with `enforcement_mode = "DRY_RUN"`, which logs would-be denials to `system.access.outbound_network` (`DRY_RUN_DENIAL`) without blocking. Review them with the customer and switch to `"ENFORCED"` only after approval. Changing enforcement may require restarting compute.
+- **Propagation.** Workspace binding changes can take up to 24 hours.
+- **Reuse.** Accounts cap the number of policies, so use one policy per egress profile, not per workspace. Give each a unique, prefixed `network_policy_id` and record which workspaces bind to it.
+- **Cleanup.** Rebind affected workspaces to `default-policy` (or the replacement) before destroying a policy.
 
-Approval gate: creating a policy, binding a workspace, and changing enforcement from DRY_RUN to ENFORCED are all remote mutations. List each one in the change set. An ENFORCED policy can break serverless jobs that reach destinations you did not list, so get explicit approval for that step on its own.
+```hcl
+resource "databricks_account_network_policy" "egress" {
+  provider          = databricks.mws
+  network_policy_id = "${var.prefix}-egress"
+  egress = {
+    network_access = {
+      restriction_mode = "RESTRICTED_ACCESS"
+      allowed_internet_destinations = [
+        { destination = "pypi.org", internet_destination_type = "DNS_NAME" }   # example; use the customer's list
+      ]
+      allowed_storage_destinations = [
+        # one object per bucket/account, fields per cloud file
+      ]
+      policy_enforcement = { enforcement_mode = "DRY_RUN" }   # ENFORCED only after approval
+    }
+  }
+}
+
+resource "databricks_workspace_network_option" "this" {   # update-only: first apply moves the workspace onto the policy
+  provider          = databricks.mws
+  workspace_id      = var.workspace_id
+  network_policy_id = databricks_account_network_policy.egress.network_policy_id
+}
+```
+
+Approval gate: creating a policy, binding a workspace, and moving DRY_RUN to ENFORCED are remote mutations. An ENFORCED policy can break serverless jobs that reach unlisted destinations, so get approval for that step on its own.
 
 ## Classic compute egress (the network policy does not cover it)
 
-A serverless network policy restricts **serverless only**. Classic clusters in the customer VNet/VPC egress through the customer's own routes, NAT, and firewall. A `RESTRICTED_ACCESS` policy next to a NAT gateway or a `0.0.0.0/0` route to the internet leaves classic egress open (seen in stress testing on Azure and GCP: `egress_restricted` failed).
+A network policy restricts **serverless only**. Classic clusters egress through the customer's own routes, NAT, and firewall, so a `RESTRICTED_ACCESS` policy next to a NAT gateway or a `0.0.0.0/0` internet route leaves classic egress open.
 
 When the customer agrees to restrict egress:
 
-- **Restrict both.** Serverless with a network policy (above), classic with the per-cloud pattern: AZURE.md, GCP.md, AWS.md ("Classic compute egress").
-- **Or say so plainly.** If you only restrict serverless, tell the customer "serverless egress is restricted, classic egress is not." Record the requirement as **not met** unless the customer explicitly accepts that scope.
-- **Route, firewall, and NAT changes are remote mutations.** List them in the approval-gate change set. A wrong deny can stop clusters from starting, so apply the allows before the deny.
-- **Verify on both planes.** From a classic cluster AND from serverless (notebook or SQL warehouse), call a host that is not allowlisted, for example `curl -sS -m 10 https://example.com` (classic, `%sh`) or the equivalent Python request on serverless. It must fail on both. Then start a fresh classic cluster and run `SELECT 1` to confirm the allowlist still covers Databricks traffic.
+- **Restrict both planes.** Serverless with a network policy, classic with the per-cloud pattern in AZURE.md, AWS.md, GCP.md ("Classic compute egress"). If only serverless is restricted, say so plainly and record the requirement as **not met** unless the customer explicitly accepts classic egress staying open.
+- **Route, firewall, and NAT changes are remote mutations.** List them in the change set. Apply the allows before the deny, or new clusters fail to start.
+- **Verify on both planes.** From a classic cluster (`%sh curl -sS -m 10 https://example.com`) and from serverless (the equivalent Python request), a non-allowlisted host must fail. Then start a fresh classic cluster and run `SELECT 1` to confirm Databricks traffic still flows.
 
 ## Network logging default
 
-Turn on flow logs on the workspace network by default. Flow logs are cheap, they show what got blocked, and stress tests found them missing on most GCP and AWS deployments.
+Turn on flow logs on the workspace network by default. They are cheap and show what got blocked.
 
-- **Azure** -- VNet flow logs to a storage account (Network Watcher). Customer choice of retention.
-- **GCP** -- `log_config` on the workspace subnet. See GCP.md ("Network logging default").
-- **AWS** -- `aws_flow_log` on the workspace VPC to S3 or CloudWatch. See AWS.md ("Network logging default").
+- **Azure** -- VNet flow logs to a storage account (Network Watcher), retention per customer.
+- **GCP** -- `log_config` on the workspace subnet (GCP.md, "Network logging default").
+- **AWS** -- `aws_flow_log` on the workspace VPC (AWS.md, "Network logging default").
 
 ## NCC private endpoint rules (Terraform resources)
 
-- `databricks_mws_network_connectivity_config` -- account-level. `name` must match `^[0-9a-zA-Z-_]{3,30}$`. `region` is immutable, and only workspaces in the same region can reference the NCC. Changing either field forces a new resource.
-- `databricks_mws_ncc_private_endpoint_rule` -- one per target. Requires `network_connectivity_config_id`; the target arguments depend on the cloud (see the per-cloud files). Changing the target forces a new resource.
-- `databricks_mws_ncc_binding` -- attaches an NCC to a workspace with `network_connectivity_config_id` and `workspace_id`.
+```hcl
+resource "databricks_mws_network_connectivity_config" "ncc" {
+  provider = databricks.mws
+  name     = "ncc-${var.prefix}"   # ^[0-9a-zA-Z-_]{3,30}$
+  region   = var.region            # immutable; must match the workspaces
+}
 
-**Rule lifecycle.** A rule's `connection_state` moves through:
+resource "databricks_mws_ncc_binding" "ncc" {
+  provider                       = databricks.mws
+  network_connectivity_config_id = databricks_mws_network_connectivity_config.ncc.network_connectivity_config_id
+  workspace_id                   = var.workspace_id
+}
+```
 
-| State | Meaning | Action |
-|---|---|---|
-| `CREATING` | Creation in progress | Wait |
-| `PENDING` | Created and awaiting approval on the target side | Approve on the target (see per-cloud file) |
-| `ESTABLISHED` | Approved; rule is live | Nothing |
-| `CREATE_FAILED` | Creation failed | Read `error_message`, fix, recreate |
-| `REJECTED` | Target owner rejected the connection | Investigate; recreate after the fix |
-| `DISCONNECTED` | Removed by the target owner | Delete the rule |
-| `EXPIRED` | Not approved within 14 days | Recreate |
+Add one `databricks_mws_ncc_private_endpoint_rule` per target; its target arguments are per cloud (see the cloud files) and changing them forces a new resource.
 
-Rules take effect only in `ESTABLISHED`. Approving a connection on the target side is a customer-side remote action, so list it in the approval plan.
+**Rule lifecycle (`connection_state`).** `CREATING` → `PENDING` (approve on the target side; a customer-side action, so list it in the plan) → `ESTABLISHED` (the only state where the rule works). `CREATE_FAILED` or `REJECTED`: read `error_message`, fix, recreate. `DISCONNECTED` (removed by the target owner): delete the rule. `EXPIRED` (not approved within 14 days): recreate.
 
-**Per-cloud status:**
+**Per cloud:** Azure uses `resource_id` + `group_id` (storage) or `resource_id` + `domain_names` (Private Link Service). AWS uses `endpoint_service` + `resource_names` (S3) or `endpoint_service` + `domain_names` (VPC endpoint service). GCP: see GCP.md.
 
-- **Azure** -- `resource_id` + `group_id` (for example `blob`, `dfs`) for a storage account, or `resource_id` + `domain_names` for a Private Link Service. See AZURE.md.
-- **AWS** -- `endpoint_service` + `resource_names` (S3 bucket names) for S3, or `endpoint_service` + `domain_names` for a VPC endpoint service. See AWS.md.
-- **GCP** -- Databricks docs describe NCC private endpoint rules as Private Service Connect endpoints on GCP. The provider reference for `databricks_mws_ncc_private_endpoint_rule` lists only AWS and Azure arguments, so **GCP HCL is not verified here**. See GCP.md.
-
-**Limits.** NCC counts are per region. A shared account hit `Too many Network Connectivity Configs ... in region` (seen in stress testing). Count existing NCCs in the target region before creating new ones, and reuse one NCC per region where the workspaces can share it. Delete only NCCs this workflow created (see the approval gate). The per-region limits in the Azure and AWS files come from earlier notes and were not re-verified in this pass.
+**Limits.** NCCs and private endpoints are capped per account per region (numbers in the cloud files). Count existing NCCs in the target region before creating one, reuse one NCC per region where workspaces can share it, and delete only NCCs this workflow created.
 
 ## Cross-links
 

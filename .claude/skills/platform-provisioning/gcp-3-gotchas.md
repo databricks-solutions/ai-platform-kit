@@ -133,14 +133,7 @@ Keep `google-id` on the account-level provider; switch only the workspace provid
 
 ## `databricks_mws_log_delivery` fails with `Invalid CredentialsId` on GCP
 
-Symptom: `databricks_mws_log_delivery` fails on GCP with `Invalid CredentialsId` (seen on three stress-test runs). The provider sends an empty `credentials_id`. The provider docs describe only an AWS IAM role credential and have no GCP example, so GCP log delivery through Terraform currently fails.
-
-Do NOT work around it:
-- Never create a log delivery configuration outside Terraform (no account API call, no `terraform import`). The provider docs say import is not supported, and a configuration cannot be deleted, only disabled, with at most two enabled account-level configurations. A workaround leaves state drift and limits you cannot clear.
-
-Path on GCP:
-1. Use the `system.access.audit` system table when system schemas can be enabled (see the Audit logs section in `../workspace-config/SKILL.md`).
-2. If system schemas cannot be enabled (the "Global UC is disabled" error), escalate to Databricks and record audit log delivery as NOT MET in the handover.
+The provider sends an empty `credentials_id`, and its docs describe only an AWS IAM role credential, so GCP log delivery through Terraform fails. Do NOT create a delivery configuration outside Terraform (account API call or `terraform import`): import is not supported, configurations cannot be deleted (only disabled), and at most two can be enabled, so a workaround leaves drift you cannot clear. Use `system.access.audit` instead, or escalate if system schemas cannot be enabled (see "Audit logs and system tables" in `../workspace-config/SKILL.md`).
 
 ## Cross-references
 

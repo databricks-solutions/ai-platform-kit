@@ -60,78 +60,54 @@ After attaching an NCC to a workspace or modifying NCC rules, wait approximately
 
 ### NCC to ADLS Gen2 / Blob storage (Terraform)
 
-Use this when serverless compute must reach a storage account that is locked down to private endpoints. The storage account side is the target, so no load balancer or PLS is needed.
-
-Verified against the provider reference for `databricks_mws_ncc_private_endpoint_rule`: `resource_id` is the storage account resource ID, and `group_id` is the sub-resource (`blob` in the provider example). `group_id` and `domain_names` are mutually exclusive.
+Use this when serverless compute must reach a storage account locked down to private endpoints. The storage account is the target, so no load balancer or PLS is needed. `resource_id` is the storage account ID and `group_id` the sub-resource; `group_id` and `domain_names` are mutually exclusive. Verify argument names against your pinned provider version.
 
 ```hcl
-resource "databricks_mws_network_connectivity_config" "ncc" {
-  provider = databricks.mws
-  name     = "ncc-${var.prefix}"            # 3-30 chars, [0-9a-zA-Z-_]
-  region   = var.region
-}
-
-resource "databricks_mws_ncc_private_endpoint_rule" "adls_dfs" {
+# NCC + binding: SKILL.md. One rule per sub-resource on each locked-down account (here the UC account from unity-catalog-setup/AZURE.md)
+resource "databricks_mws_ncc_private_endpoint_rule" "adls" {
+  for_each                       = toset(["dfs", "blob"])
   provider                       = databricks.mws
   network_connectivity_config_id = databricks_mws_network_connectivity_config.ncc.network_connectivity_config_id
-  resource_id                    = azurerm_storage_account.catalog.id
-  group_id                       = "dfs"   # ADLS Gen2 (hierarchical namespace)
-}
-
-resource "databricks_mws_ncc_private_endpoint_rule" "adls_blob" {
-  provider                       = databricks.mws
-  network_connectivity_config_id = databricks_mws_network_connectivity_config.ncc.network_connectivity_config_id
-  resource_id                    = azurerm_storage_account.catalog.id
-  group_id                       = "blob"
-}
-
-resource "databricks_mws_ncc_binding" "ncc" {
-  provider                       = databricks.mws
-  network_connectivity_config_id = databricks_mws_network_connectivity_config.ncc.network_connectivity_config_id
-  workspace_id                   = var.workspace_id
+  resource_id                    = azurerm_storage_account.catalog_dev.id
+  group_id                       = each.key
 }
 ```
 
-- **`group_id` rule (one rule for this path).** Create NCC rules for BOTH `dfs` and `blob` on each locked-down storage account. This is the same baseline as the direct private endpoints for classic compute in `unity-catalog-setup/AZURE.md` ("Storage network hardening and CMK", step 2). A `dfs`-only rule is not enough, because some storage operations hit the `blob` endpoint. The provider docs show both sub-resource types, and root DBFS needs both. Confirm the set during the dry run or the first query.
-- **Approval (customer-side action).** The rule stays `PENDING` until the storage account's private endpoint connection is approved. In the Azure portal this is the storage account's Networking > Private endpoint connections blade. Include this approval in the plan, and check `connection_state` reaches `ESTABLISHED` before running queries.
-- **Storage firewall.** The storage account must allow the private endpoint path. Setting it to deny public access is a separate customer decision. Do not change it without approval.
-- **Egress policy storage fields (Azure).** Storage destinations in a `databricks_account_network_policy` use `azure_storage_account`, `azure_storage_service` (for example `blob` or `dfs`), and `storage_destination_type = "AZURE_STORAGE"`. Those are the provider schema's fields. **The exact combination for a given storage account is not verified here.** Run the policy in `DRY_RUN` first and check the denial log before `ENFORCED`.
+- **Both `dfs` and `blob`.** A `dfs`-only rule is not enough: some storage operations hit `blob`, and the workspace root storage (DBFS root) needs both. This matches the direct private endpoints for classic compute in `unity-catalog-setup/AZURE.md`.
+- **Approval (customer-side action).** Rules stay `PENDING` until the private endpoint connection is approved on the storage account (Networking > Private endpoint connections). Put the approval in the plan and check `connection_state` reaches `ESTABLISHED` before running queries.
+- **Storage firewall.** Denying public access on the account is a separate customer decision. Do not change it without approval.
+- **Egress policy storage fields.** In the SKILL.md network policy, Azure storage destinations use `storage_destination_type = "AZURE_STORAGE"` with `azure_storage_account` (account name) and `azure_storage_service` (`blob` or `dfs`). Run the policy in `DRY_RUN` and check the denial log before `ENFORCED`.
 
 ## Classic compute egress (Azure Firewall / NVA)
 
-A NAT gateway on the host and container subnets is open egress. To restrict classic egress, use the Databricks data exfiltration protection pattern (hub-spoke, SRA): Azure Firewall or an NVA in the hub, and a route table on **both** Databricks subnets that sends `0.0.0.0/0` to the firewall's private IP.
+A NAT gateway on the host and container subnets is open egress. To restrict classic egress, use the Databricks data exfiltration protection pattern: Azure Firewall or an NVA in the hub, and a route table on **both** Databricks subnets sending `0.0.0.0/0` to the firewall's private IP.
 
-- **Firewall allowlist.** Application rules for the Databricks FQDNs of the workspace region (control plane, web app, SCC relay if classic Private Link is not configured, artifact and log Blob storage, system tables storage, Event Hubs, metastore if legacy HMS is used). Network rules only for endpoints that cannot use FQDNs. Take the list from the Databricks firewall-rules and IP/domain-by-region pages, not from memory.
+- **Firewall allowlist.** Application rules for the Databricks FQDNs of the workspace region (control plane, web app, SCC relay if classic Private Link is not configured, artifact and log Blob storage, system tables storage, Event Hubs, metastore if legacy HMS is used). Take the list from the Databricks firewall-rules and IP/domain-by-region pages, not from memory.
 - **No TLS inspection** on control plane or SCC relay traffic. It breaks clusters.
-- **Do not add service-tag routes with next hop `Internet`** (`AzureDatabricks`, `Storage`, `EventHub`) when the goal is egress restriction. They are more specific than `0.0.0.0/0`, so they bypass the firewall. Service endpoint policies are the documented way to keep Databricks system storage off the firewall.
-- **Remove the NAT gateway association** from both subnets once the route is in place. Get approval, because it is a remote mutation.
+- **No service-tag routes with next hop `Internet`** (`AzureDatabricks`, `Storage`, `EventHub`) when restricting egress. They are more specific than `0.0.0.0/0` and bypass the firewall. Use service endpoint policies to keep Databricks system storage off the firewall.
+- **Remove the NAT gateway association** from both subnets once the route is in place (remote mutation, needs approval).
 
 ```hcl
 resource "azurerm_route_table" "dbx_egress" {
   name                = "${var.prefix}-dbx-egress-rt"
   location            = var.location
   resource_group_name = var.resource_group_name
-
   route {
     name                   = "default-to-firewall"
     address_prefix         = "0.0.0.0/0"
     next_hop_type          = "VirtualAppliance"
-    next_hop_in_ip_address = var.hub_firewall_private_ip   # azurerm_firewall.hub.ip_configuration[0].private_ip_address
+    next_hop_in_ip_address = var.hub_firewall_private_ip
   }
 }
 
-resource "azurerm_subnet_route_table_association" "host" {
-  subnet_id      = azurerm_subnet.host.id        # "public" subnet
-  route_table_id = azurerm_route_table.dbx_egress.id
-}
-
-resource "azurerm_subnet_route_table_association" "container" {
-  subnet_id      = azurerm_subnet.container.id   # "private" subnet
+resource "azurerm_subnet_route_table_association" "dbx" {
+  for_each       = { host = azurerm_subnet.host.id, container = azurerm_subnet.container.id }
+  subnet_id      = each.value
   route_table_id = azurerm_route_table.dbx_egress.id
 }
 ```
 
-Deploy the firewall rules first, then the route table. If the route lands before the allowlist, new clusters fail to start. Verify on both planes (SKILL.md, "Classic compute egress").
+Deploy the firewall rules first, then the route table, or new clusters fail to start. Verify on both planes (SKILL.md, "Classic compute egress").
 
 Docs: https://learn.microsoft.com/en-us/azure/databricks/security/network/data-exfiltration-protection/architecture, https://learn.microsoft.com/en-us/azure/databricks/security/network/classic/udr, https://learn.microsoft.com/en-us/azure/databricks/resources/firewall-rules, SRA module https://github.com/databricks/terraform-databricks-sra/tree/main/azure
 
@@ -147,6 +123,6 @@ Docs: https://learn.microsoft.com/en-us/azure/databricks/security/network/data-e
 
 - **NCC PE domain must match UC connection host exactly.** The domain string in the NCC private endpoint rule and the `host` field in the Unity Catalog connection must be character-for-character identical. A trailing slash, different casing, or any variation causes the connection to fail silently.
 
-- **NCC limits.** 10 NCCs per region, 30 private endpoint rules per region. Plan accordingly for multi-workspace deployments.
+- **NCC limits.** Per account: up to 20 NCCs per region, 100 private endpoints per region across those NCCs, and 50 workspaces per NCC (https://learn.microsoft.com/en-us/azure/databricks/security/network/serverless-network-security/serverless-private-link). Plan accordingly for multi-workspace deployments.
 
 - **Two-phase deploy for private link + UC.** Terraform provider blocks cannot reference resource attributes for the `host` parameter. Deploy workspaces first (Phase 1), then set workspace URLs in tfvars and apply again for catalogs, schemas, and grants (Phase 2).
