@@ -29,7 +29,7 @@ Verification is **mandatory** (never skip it), but the verification itself creat
 
 ## Why this is its own skill
 
-Deployment verification is the most-skipped step in every platform stress test. Agents reach for the cheapest path (serverless SQL) because it's the fastest and the cluster cold-start warning in `workspace-config` discourages classic. Result: skill gaps that only surface on classic clusters never get caught until a real customer hits them in prod. **This skill exists to make verification impossible to forget and impossible to half-do.**
+Deployment verification is the most commonly skipped step after a deploy. Agents reach for the cheapest path (serverless SQL) because it's the fastest and the cluster cold-start warning in `workspace-config` discourages classic. Result: skill gaps that only surface on classic clusters never get caught until a real customer hits them in prod. **This skill exists to make verification impossible to forget and impossible to half-do.**
 
 ## The Three Paths
 
@@ -47,6 +47,10 @@ The most informative test. Surfaces:
 **Minimum cluster spec:**
 
 ```hcl
+data "databricks_spark_version" "lts" {
+  long_term_support = true
+}
+
 data "databricks_node_type" "verify" {
   # DO NOT use the bare "smallest" preset — on AWS it picks m5d.large (2 vCPU / 8GB),
   # which fails Spark driver startup with DriverStartupTimeout 300s on a fresh
@@ -361,4 +365,4 @@ Or leave them in place if the customer wants the warehouses/clusters for ongoing
 
 - `platform-provisioning/SKILL.md` — references this as the mandatory final step after workspace deployment.
 - `workspace-config/SKILL.md` — references this when deploying or modifying SQL warehouses, cluster policies, or job compute.
-- Stress-test spawn prompts — reference this skill explicitly. If a stress-test agent reports "verified" without all three paths, the run is incomplete.
+- Any agent prompt that delegates a deployment should reference this skill explicitly. If an agent reports "verified" without all three paths, the run is incomplete.

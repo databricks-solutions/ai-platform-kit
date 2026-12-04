@@ -116,10 +116,10 @@ How you grant your SP workspace admin depends on whether the workspace has Ident
 
 | Workspace state | What to use | Notes |
 |---|---|---|
-| **No metastore assigned (no IF)** | `databricks_mws_permission_assignment` Terraform resource | Standard SRA pattern. Resource succeeds. |
-| **Metastore assigned (IF enabled)** | Account admin role only | `databricks_mws_permission_assignment` returns "APIs not available" — REMOVE the resource. Account admin SPs auto-resolve as workspace admin via IF. |
+| **No metastore assigned yet** | Assign the metastore first | `databricks_mws_permission_assignment` fails with "Permission assignment APIs are not available for this workspace". |
+| **Metastore assigned (IF enabled)** | `databricks_mws_permission_assignment` with `depends_on = [databricks_metastore_assignment.this]` | Succeeds. Account admin SPs also resolve as workspace admin via IF. Full rule: `identity-governance/SKILL.md` "Workspace assignments". |
 
-If you're not sure which state you'll be in mid-apply, use the SRA pattern: assign the metastore in the same plan, and skip explicit `mws_permission_assignment` (it will fail). The SRA's `aws/tf/main.tf` orders module dependencies so `unity_catalog_metastore_assignment` runs before workspace-level catalog operations precisely so IF is on by then.
+Assign the metastore in the same plan. The SRA's `aws/tf/main.tf` orders module dependencies so `unity_catalog_metastore_assignment` runs before workspace-level catalog operations precisely so IF is on by then.
 
 ## Common auth pitfalls (read these before debugging auth errors)
 
