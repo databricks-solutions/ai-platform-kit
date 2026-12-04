@@ -1,6 +1,6 @@
 # GCP — Gotchas
 
-Sharp edges that have bitten real deploys. Each one is a real finding from stress runs or field engagements.
+Sharp edges that have bitten real deploys. Each one is a real finding from actual deployments.
 
 ## `custom_tags` is AWS-only on `databricks_mws_workspaces`
 
@@ -96,7 +96,7 @@ Databricks SQL warehouse tag values match `^([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z
 
 ## BANNED workspace name reuse delay
 
-Deleting a workspace puts the name in a `BANNED` state for approximately **1 hour**. You cannot reuse the name immediately after destroy. Either wait, or append a short random suffix to workspace names (`${var.prefix}-ws-${random_id.suffix.hex}`) so destroy/recreate cycles in stress tests and dev loops aren't blocked.
+Deleting a workspace puts the name in a `BANNED` state for approximately **1 hour**. You cannot reuse the name immediately after destroy. Either wait, or append a short random suffix to workspace names (`${var.prefix}-ws-${random_id.suffix.hex}`) so destroy/recreate cycles in dev loops aren't blocked.
 
 ## PREMIUM vs ENTERPRISE tier availability
 

@@ -39,14 +39,8 @@ Apply MODERATE pushback. Ask clarifying questions when the request is ambiguous,
 
 ## Approval gate for remote mutations
 
-Before you create, modify, or delete any remote resource (metastore, catalog, schema, external location, storage credential, grant -- any `terraform apply` or `databricks ... create|delete|update`), present ONE plan and get explicit approval:
-
-1. **Target** -- the account/workspace/metastore, the `--profile` (or host), and the cloud.
-2. **Change set** -- every resource to be created / modified / deleted, batched for the whole task. One approval for the set (like reviewing a `terraform plan`), not one prompt per resource.
-3. **Wait for explicit approval**, then execute **only** the approved scope; if it changes, re-present and re-approve.
-4. **Retry / recovery** uses the same gate. **Cleanup** is limited to resources this workflow created in this session and is reported to the user -- never delete pre-existing catalogs/locations/grants without asking.
-
-This governs *what gets changed*, not design choices. It is the default for interactive use; auto-approve / headless mode is the customer's choice and responsibility (see SECURITY.md).
+Every remote mutation here (metastore, catalog, schema, external location, storage credential, grant) goes through the approval gate in [`platform-provisioning/SKILL.md`](../platform-provisioning/SKILL.md#approval-gate-for-remote-mutations): one batched plan (target + full change set), explicit approval, then only the approved scope.
+Cleanup is limited to resources this workflow created; never delete pre-existing catalogs, locations or grants without asking.
 
 ## Opinionated Defaults
 
@@ -86,9 +80,9 @@ These are the recommended production design. Apply them unless the user explicit
 - `gcp-unity-catalog` -- GCS + metastore + auto-generated SA + catalog + schemas
 
 Fetch reference patterns from the Databricks Terraform repos before writing any Terraform, in this order:
-1. **`https://github.com/databricks-solutions/technical-services-solutions`** (path `workspace-setup/terraform-examples/`) — **START HERE.** Self-contained UC scenarios curated by Databricks Shared Technical Services. Notably `azure/azure-vnet-injection-uc/` (full UC stack: metastore + access connector + storage + external location + catalog) and the AWS/GCP BYOVPC scenarios with UC metastore create-or-attach. Actively maintained.
+1. **`https://github.com/databricks-solutions/technical-services-solutions`** (path `workspace-setup/terraform-examples/`) — **START HERE.** Self-contained UC scenarios curated by Databricks Shared Technical Services. Notably `azure/azure-vnet-injection-uc/` (full UC stack: metastore + access connector + storage + external location + catalog) and the AWS/GCP BYOVPC scenarios with UC metastore create-or-attach.
 2. **`https://github.com/databricks/terraform-databricks-sra`** — SRA-compliant UC patterns with enterprise hardening (CMK on UC managed storage, account-level group/SP management, log delivery).
-3. **`https://github.com/databricks/terraform-databricks-examples`** — broader UC examples per cloud. **Updates more slowly — verify provider versions before relying on it.**
+3. **`https://github.com/databricks/terraform-databricks-examples`** — broader UC examples per cloud. Check the provider versions it pins against current releases before reusing it.
 
 **IMPORTANT:** Once you know the cloud, read the cloud-specific file for this skill:
 - Azure --> read `AZURE.md` in this skill directory
@@ -97,24 +91,25 @@ Fetch reference patterns from the Databricks Terraform repos before writing any 
 
 ## Workflow: UC via SDK/API (No Terraform)
 
-For existing workspaces where Terraform is not managing the infrastructure.
+For existing workspaces where the customer explicitly does not want Terraform. The kit default is Terraform for every persistent resource (use the workflow above); these calls are the reference for that exception and still go through the approval gate.
 
 **Step 1: Create metastore (account API)**
 One metastore per region. Check if one already exists first.
 ```
-PUT /api/2.1/accounts/{account_id}/metastores
-{"name": "...", "storage_root": "s3://... or abfss://... or gs://...", "region": "..."}
+POST /api/2.0/accounts/{account_id}/metastores
+{"metastore_info": {"name": "...", "storage_root": "s3://... or abfss://... or gs://...", "region": "..."}}
 ```
 The creator owns it until you set `owner` to the admin group (see Opinionated Defaults).
 
 **Step 2: Configure data access (cloud-specific)**
 Read the cloud-specific file (AZURE.md / AWS.md / GCP.md) for the exact setup: IAM roles, access connectors, or GCP service accounts.
 
-**Step 3: Assign metastore to workspace**
+**Step 3: Assign metastore to workspace (account API)**
 ```
-PUT /api/2.1/accounts/{account_id}/workspaces/{workspace_id}/metastore
-{"metastore_id": "..."}
+POST /api/2.0/accounts/{account_id}/workspaces/{workspace_id}/metastores/{metastore_id}
+{"metastore_assignment": {"workspace_id": <workspace_id>, "metastore_id": "..."}}
 ```
+`PUT` on the same path updates an existing assignment. In Terraform this is `databricks_metastore_assignment`.
 
 **Step 4: Create catalogs + schemas (workspace API)**
 Databricks auto-creates a `main` catalog on metastore assignment. Use a different name for your catalogs.
