@@ -13,7 +13,7 @@ Apply MINIMAL pushback. These are day-2 operations -- the customer generally kno
 
 - **PAT with no expiry requested** -- suggest once: "Want to set a 90-day lifetime? Tokens without expiry are a security risk if leaked." If they say no, create it without expiry.
 - **Disabling IP access lists** -- confirm once: "This removes network restrictions -- all IPs will be able to reach the workspace API. Proceed?" Then do it.
-- **Removing the `deployer_temp` entry** -- explain once that the deployer machine loses access and state how future applies and destroys will reach the workspace (see "After the deployer entry is removed" under IP access lists). Confirm, then do it through Terraform only.
+- **Removing the `deployer_temp` entry** -- explain once that the deployer machine loses access and state how future applies and destroys will reach the workspace (see IP access lists). Confirm, then do it through Terraform only.
 - **terraform destroy** -- ALWAYS confirm before executing. This is irreversible. List what will be destroyed and get explicit yes/no.
 - **Everything else** -- no pushback on *design choices* (warehouse sizes, policy definitions, secret values, config keys). But actually applying them is a remote mutation: run it through the approval gate below first.
 
@@ -67,12 +67,41 @@ Restrict which IP addresses can reach the workspace API and UI.
 - **Create** an allow list (only these IPs can connect) or deny list (block these IPs).
 - **List** existing access lists to audit current restrictions.
 
-A list does nothing until enforcement is on. Creating a list does not enable enforcement. Enforcement is the workspace setting `enableIpAccessLists`, and it is set through Terraform (Terraform-only principle, see `platform-provisioning/SKILL.md`), using the workspace-level provider:
+Creating a list does not enable enforcement. Enforcement is the workspace setting `enableIpAccessLists`, set through Terraform (Terraform-only principle, see `platform-provisioning/SKILL.md`) with the workspace-level provider.
+
+**CRITICAL: Self-lockout prevention.** Once enforcement is on, any plan, apply, or destroy from an IP that is not on a list fails, and the fix lives outside Terraform. So the deployer IP gets its own temporary, auto-detected entry:
 
 ```hcl
+data "http" "deployer_ip" {
+  url = "https://ifconfig.me"
+}
+
+variable "keep_deployer_access" {
+  type    = bool
+  default = true   # false only in the final removal apply (see lifecycle below)
+}
+
+# Temporary entry for the deployer/runner egress IP.
+resource "databricks_ip_access_list" "deployer_temp" {
+  count        = var.keep_deployer_access ? 1 : 0
+  label        = "deployer_temp"
+  list_type    = "ALLOW"
+  ip_addresses = ["${chomp(data.http.deployer_ip.response_body)}/32"]
+}
+
+resource "databricks_ip_access_list" "allow_list" {
+  label        = "allow_in"
+  list_type    = "ALLOW"
+  ip_addresses = var.allowed_ips   # customer CIDRs + NAT egress IP (see below); never the deployer IP
+
+  # REQUIRED. Created in parallel, the API rejects this list with
+  # "Your current IP ... will not be allowed to access the workspace under current configuration".
+  depends_on = [databricks_ip_access_list.deployer_temp]
+}
+
 resource "databricks_workspace_conf" "this" {
   custom_config = {
-    "enableIpAccessLists" = true
+    "enableIpAccessLists" = "true"
   }
 
   # Enforce only after every list exists, including the deployer entry.
@@ -83,84 +112,30 @@ resource "databricks_workspace_conf" "this" {
 }
 ```
 
-**Read back every `workspace_conf` key after apply.** On the first apply of a fresh workspace a key can silently not persist (`maxTokenLifetimeDays` read back 730 after setting 30). Check each key with `databricks workspace-conf get-status <key>` (or a `terraform plan` that must be clean). If a value did not stick, re-apply through the approval gate and read it back again.
+The deployer IP is detected at plan time. If it changes (dynamic ISP, moving networks), the next plan fails with the same `Your current IP ...` error. Run from an allowed network; do not edit the list by hand.
 
-**CRITICAL: Self-lockout prevention.** Terraform reaches the workspace from the deployer's current IP. Once enforcement is on, any plan, apply, or destroy from an IP that is not on a list fails, and the fix lives outside Terraform. So the deployer IP always gets its own temporary entry, auto-detected, and it stays until the final approved apply.
-
-```hcl
-data "http" "deployer_ip" {
-  url = "https://ifconfig.me"
-}
-
-variable "allowed_ips" {
-  type        = list(string)   # customer CIDR ranges
-  description = "Customer ranges allowed to reach the workspace"
-}
-
-variable "keep_deployer_access" {
-  type    = bool
-  default = true   # set to false only in the final, approved apply (see lifecycle below)
-}
-
-# Customer ranges only (plus the NAT egress IP, see below). Do not put the deployer IP here.
-resource "databricks_ip_access_list" "allow_list" {
-  label        = "allow_in"
-  list_type    = "ALLOW"
-  ip_addresses = var.allowed_ips
-
-  # REQUIRED in every variant. Created in parallel, the API rejects this list with
-  # "Your current IP ... will not be allowed to access the workspace under current configuration".
-  depends_on = [databricks_ip_access_list.deployer_temp]
-}
-
-# Temporary entry for the deployer/runner egress IP.
-resource "databricks_ip_access_list" "deployer_temp" {
-  count        = var.keep_deployer_access ? 1 : 0
-  label        = "deployer_temp"
-  list_type    = "ALLOW"
-  ip_addresses = ["${chomp(data.http.deployer_ip.response_body)}/32"]
-}
-```
-
-Notes on this pattern:
-- The deployer IP is detected at plan time. If the runner's IP changes (dynamic ISP, moving networks), the entry no longer matches and the next plan can fail with `Your current IP ... will not be allowed to access the workspace under current configuration`. The fix is to run from an allowed network, not to edit the list by hand.
-- Treat multiple ALLOW lists as a union. Confirm this on the first apply by checking that `terraform plan` is clean from the deployer machine right after enforcement is enabled.
-
-**RULE: allow the NAT egress IP when there is no back-end PrivateLink.** Without back-end Private Link / PSC, classic clusters reach the control plane from the workspace's NAT public IP. If that IP is not on an ALLOW list, classic compute fails (clusters do not start, UC calls return 403). Whenever an IP ACL is agreed at intake, ask for this IP and add it to `allowed_ips`:
+**RULE: allow the NAT egress IP when there is no back-end PrivateLink.** Without back-end Private Link / PSC, classic clusters reach the control plane from the workspace's NAT public IP. If that IP is not on an ALLOW list, classic compute fails (clusters do not start, UC calls return 403). Whenever an IP access list is agreed, ask for this static IP and add it to `allowed_ips`:
 - **Azure:** the NAT gateway public IP (or public IP prefix) attached to the workspace subnets.
 - **AWS:** the Elastic IP of the NAT gateway in the workspace VPC.
-- **GCP:** the Cloud NAT IP of the workspace VPC. Use manual allocation with reserved static IPs; auto-allocated IPs can change.
-Use static IPs on every cloud so the entry stays valid. Serverless compute does not use this path.
+- **GCP:** the Cloud NAT IP of the workspace VPC, with manual allocation of reserved static IPs (auto-allocated IPs can change).
 
 ### Temporary deployer entry: lifecycle
 
-1. **Enable with the deployer entry in place.** Create the lists and enable `enableIpAccessLists` in one approved plan. Keep `keep_deployer_access = true`.
-2. **Keep it through verification and handover.** `deployment-verification` runs from this IP, so it must still be allowed. Run verification before the entry is removed.
-3. **Remove it in its own final apply, from a network inside `allowed_ips`, through Terraform only, with NO other workspace-level resources in the plan.** The API rejects deleting the entry that admits the caller (same `Your current IP ... will not be allowed` error), so this apply CANNOT run from the deployer IP. Run it from a VPN, bastion, or self-hosted runner in an allowed range, or from a short-lived runner behind the workspace NAT whose egress IP is allowed (for example an ephemeral job-cluster runner that executes `terraform apply`). **If no such runner exists in this session, do not work around it:** write the removal into the handover as a runbook step (runner, allowed CIDR, the commands below) and report it as **NOT DONE**. Never claim it was removed. Only when the customer approves the handover, set `keep_deployer_access = false` and run `terraform plan -out=tfplan`. Then check the plan before applying. It must contain exactly one change, the deletion of the deployer entry:
+1. **Enable with the deployer entry in place.** Create the lists and enable enforcement in one approved plan, with `keep_deployer_access = true`.
+2. **Keep it through verification and handover.** `deployment-verification` runs from this IP.
+3. **Remove it in its own final apply, from a network inside `allowed_ips`.** The API rejects deleting the entry that admits the caller, so this apply cannot run from the deployer IP. Use a VPN, bastion, or self-hosted runner in an allowed range, or a short-lived runner behind the workspace NAT whose egress IP is allowed. **If no such network is available in this session,** write the removal into the handover as a runbook step (runner, allowed CIDR, the commands below) and report it as **NOT DONE**. Otherwise, once the customer approves, set `keep_deployer_access = false`, run `terraform plan -out=tfplan`, and check that the plan contains exactly one change:
    ```bash
    terraform show -json tfplan | jq -r '[.resource_changes[] | select(.mode == "managed" and .change.actions != ["no-op"]) | .address] | join("\n")'
    # expected output, exactly one line:
    # databricks_ip_access_list.deployer_temp[0]
    ```
-   If the output lists anything else (workspace settings, clusters, grants, catalogs, bindings, or any other create, update or delete), stop. Do not apply. Apply those changes in an earlier approved apply while the entry still exists, then re-plan and repeat the check. Apply the removal only when the check passes.
-4. **Never remove the entry outside Terraform.** No notebook, job, CLI or API call, and no UI edit, is allowed to delete it. Those run inside the workspace and remove the access they depend on. This is the path that locked out earlier stress-test deployers. A runner that executes `terraform apply` (step 3) is fine: the change still goes through Terraform and the plan check.
+   If anything else is listed, do not apply. Apply those changes first in an earlier approved apply while the entry still exists, then re-plan.
+4. **Never remove the entry outside Terraform.** No notebook, job, CLI or API call, and no UI edit. A runner that executes `terraform apply` (step 3) is fine: the change still goes through Terraform and the plan check.
+5. **Later runs.** Every later `plan`, `apply`, and `destroy` needs a network inside `allowed_ips`; name it in the handover (runner location, allowed CIDR). Otherwise re-add the entry (`keep_deployer_access = true`) from an allowed network, run the change, and remove it again as in step 3.
 
-### After the deployer entry is removed
+**Recovery if locked out (last resort):** restore access from the cloud console (Azure portal > Databricks workspace > Networking, or the AWS/GCP equivalent), then fix the Terraform config and re-apply through the approval gate.
 
-Terraform needs access to the workspace for every later `plan`, `apply`, and `destroy`. Once `deployer_temp` is gone, the old IP is blocked, so the handover must say how the next run gets in. Pick one and write it down with the runner location and the allowed CIDR:
-- **Preferred:** run from a network inside `allowed_ips` (VPN, bastion, or a self-hosted runner in an allowed range).
-- **Otherwise:** from an allowed network, re-add the entry first (`keep_deployer_access = true`), run the change, then remove it again in its own approved apply.
-
-`terraform destroy` follows the same rule. Confirm the network path before destroying; a destroy from a blocked IP fails partway through.
-
-### Recovery if locked out
-
-If the deployer is locked out, use the cloud console (Azure portal > Databricks workspace > Networking, or the AWS/GCP equivalent) to restore access, then fix the Terraform config and re-apply through the approval gate. This is a last resort. The temporary-entry lifecycle exists to prevent it.
-
-### PrivateLink and IP access lists
-
-- **AWS:** IP access lists do not restrict traffic that arrives over AWS PrivateLink. Users and runners on PrivateLink are not blocked by the lists. The lists still gate public-internet access, which is what the deployer entry covers.
-- **Azure and GCP:** this kit does not verify how IP access lists interact with Azure Private Link or GCP Private Service Connect. Do not assume a private path bypasses the lists. Confirm against the Databricks docs for the customer's setup before relying on a private path to avoid lockout (see `private-networking/SKILL.md`).
+**AWS PrivateLink:** IP access lists apply only to requests over the internet; private IP addresses from PrivateLink traffic cannot be blocked by them ([Databricks docs](https://docs.databricks.com/aws/en/security/network/front-end/ip-access-list)). The lists still gate public access, which is what the deployer entry covers.
 
 ## Token management
 
@@ -180,6 +155,8 @@ Common settings:
 - `enableIpAccessLists` -- enable/disable IP access list enforcement. Manage it through Terraform (`databricks_workspace_conf`), not by a direct API call; see IP access lists above.
 
 Get a setting to see its current value. Set a setting to change it. Some settings require workspace restart to take effect.
+
+**Read back every `workspace_conf` key after apply** with `databricks workspace-conf get-status <key>` (or a clean `terraform plan`); on a fresh workspace a key can fail to persist. If a value did not stick, re-apply through the approval gate and read it back again.
 
 ## Destroying infrastructure
 

@@ -119,7 +119,7 @@ Once you know the cloud (read the cloud-specific file AWS.md/AZURE.md/GCP.md), v
 - Network: VNet/VPC injection + no public IP (Secure Cluster Connectivity) as the default
 - Metastore: self-managed with own storage (never rely on auto-provisioned/vending-machine metastore)
 - Service principals for CI/CD: create per-env if multi-environment
-- **Terraform only.** All persistent resources and settings go through Terraform. That includes workspaces, metastore assignments, UC catalogs and external locations, their bindings (including workspace bindings), bucket and storage policies, SQL warehouses, cluster policies, secret scopes, IP access lists, and workspace settings such as `enableIpAccessLists`. CLI and REST API calls are for reads (`list`, `get`, status checks), for verification runs, and for short-lived verification objects that are cleaned up under `deployment-verification`. A persistent object created outside Terraform is a defect. If something cannot be done in Terraform, say so in the plan, get explicit approval for the manual step, and record it in the handover so it can be imported or reconciled later. The one carve-out is the "UC via SDK/API (No Terraform)" workflow in `unity-catalog-setup/SKILL.md`: it is only for customers who do not use Terraform, by explicit customer choice, stated in the plan. It does not extend to any other resource.
+- **Terraform only.** All persistent resources and settings go through Terraform: workspaces, metastore assignments, UC catalogs, external locations and their workspace bindings, bucket and storage policies, SQL warehouses, cluster policies, secret scopes, IP access lists, and workspace settings such as `enableIpAccessLists`. Verification objects too (the `verify/` layer in `deployment-verification`). CLI and REST API calls are for reads (`list`, `get`, status checks) and for triggering verification runs. If something cannot be done in Terraform, say so in the plan, get explicit approval for the manual step, and record it in the handover so it can be imported later. The one carve-out is the "UC via SDK/API (No Terraform)" workflow in `unity-catalog-setup/SKILL.md`, only for customers who do not use Terraform, by explicit choice stated in the plan.
 - See `unity-catalog-setup` skill (especially the cloud-specific file) for detailed storage patterns, external location hygiene, and role assignments
 
 ## Security Pre-checks
@@ -238,7 +238,7 @@ For AWS, use `token` or `oauth-m2m` auth. For GCP, use `google-credentials`. Che
 
 **Do NOT skip this step. Always run verification after a successful deploy.** It creates real resources, so present the verify-* plan and get approval first (see the approval gate in `deployment-verification/SKILL.md`). "Do not skip" means you must run verification -- not that you skip that approval.
 
-Run the verification workflow below: create 3 test notebooks, launch them in parallel, report results. This confirms that the workspace, UC, storage, and compute are all working end-to-end. A deployment is not complete until verification passes.
+Run the verification in `deployment-verification/SKILL.md` (see "Verification Workflow" below). This confirms that the workspace, UC, storage, and compute are all working end-to-end. A deployment is not complete until verification passes.
 
 ## Reference Sources
 
@@ -370,13 +370,7 @@ Use these when the customer needs Enterprise features (CMK, Private Link, ESC, c
 
 **This is MANDATORY after every deployment. Do not skip.** Present the verification resource plan and get approval first (see the approval gate in `deployment-verification/SKILL.md`) — "mandatory" means you must run verification, not that you skip that approval.
 
-Verification is defined in `deployment-verification/SKILL.md`. Follow that skill, not this section. It sets the three paths (classic cluster, serverless SQL warehouse, serverless notebook job), the CREATE/INSERT/SELECT/DROP test on a UC table, the pass criteria, the `SINGLE_USER` cluster requirement, the approval gate, and the mandatory cleanup.
-
-- The verify resources are Terraform-managed (`verification.tf`). Do not create test notebooks, jobs, clusters, or warehouses through ad-hoc REST calls and leave them behind. Anything created for verification is destroyed in the same session, with the final check from `deployment-verification`.
-- The cleanup list is part of the same approved change set, so the customer approves creation and removal together.
-- Run verification while the deployer's IP is still allowed. Do not remove a temporary IP access list entry before verification is finished (see `workspace-config/SKILL.md`, IP access lists).
-- Recorded skips are allowed only as `SKIPPED-WITH-REASON` as defined in `deployment-verification`. Report the run as "verified with skips" when any path is skipped.
-- Serverless notebook task on AWS: `deployment-verification` Path 3 uses a single-task `notebook_task` with no cluster, which the Terraform provider docs define as serverless compute. It is not yet confirmed by a live AWS run. If an AWS run rejects that shape, use the fallback noted in Path 3.
+Follow `deployment-verification/SKILL.md`. It defines the three paths, the `verify/` Terraform layer that holds every verify object, the pass criteria, skips (`SKIPPED-WITH-REASON`, reported as "verified with skips"), and the mandatory cleanup. Do not create test notebooks, jobs, clusters, or warehouses through ad-hoc CLI or REST calls.
 
 ## Error Handling
 
