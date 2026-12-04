@@ -202,9 +202,7 @@ Without `USE_CATALOG` + `USE_SCHEMA` + `SELECT` on `account users`, catalogs do 
 
 **SP needs explicit metastore permissions on foreign metastores.** If you assign a metastore someone else owns, the SP needs `CREATE_CATALOG`, `CREATE_EXTERNAL_LOCATION`, `CREATE_STORAGE_CREDENTIAL` grants on the metastore before it can create catalogs.
 
-**Storage credential creation requires the SP to own the metastore (or have CREATE_STORAGE_CREDENTIAL).** When the deploying SP is *not* the metastore owner and not an Account Admin, `databricks_storage_credential` creation fails with auth errors. Cleanest fix: set ownership in Terraform with the `owner` argument on `databricks_metastore` (for example `owner = var.deploy_sp_application_id`), so it is part of the reviewed plan and stays in state. Do not transfer ownership with an SDK or REST call.
-
-If you're following the canonical Account-Admin-SP pattern from `platform-provisioning/AWS.md`, no extra step is needed — Account Admin SPs implicitly own metastores they create.
+**Storage credential creation requires the SP to have rights on the metastore.** When the deploying SP is neither a metastore owner nor an Account Admin, `databricks_storage_credential` creation fails with auth errors. Don't make the SP the owner (the owner is an admin group, see `SKILL.md`): add the SP to that group, or grant it `CREATE_STORAGE_CREDENTIAL` / `CREATE_EXTERNAL_LOCATION` on the metastore with `databricks_grants`. Account Admin SPs need neither.
 
 **IAM trust policy propagation race vs `databricks_external_location`.** After the IAM role's trust policy is created or updated with the storage credential's `external_id` (see [IAM UC Role Setup](#iam-uc-role-setup)), `databricks_storage_credential.validate()` may return PASS while a subsequent `databricks_external_location` create still 403s with `"AWS IAM role does not have READ permissions"`. The cause is eventual consistency on the IAM trust update (typically 30–60s). **Fix:** the `time_sleep.uc_role_propagation` resource above, with every `external_location` depending on it, OR retry the apply once on 403.
 
