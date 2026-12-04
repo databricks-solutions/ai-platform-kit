@@ -4,22 +4,18 @@ Workspace creation patterns and the resources you compose. Auth is covered in [`
 
 ## Compute mode: HYBRID vs SERVERLESS
 
-Databricks GCP workspaces have a `compute_mode` attribute that determines whether the workspace supports classic clusters (HYBRID) or only serverless (SERVERLESS). The skill's older "GCP-managed VPC default" wording implied classic-capable. The Terraform behaviour below is what this kit relies on.
+Databricks GCP workspaces have a `compute_mode` attribute that determines whether the workspace supports classic clusters (HYBRID) or only serverless (SERVERLESS).
 
 | Mode | What works | What doesn't | When to use |
 |---|---|---|---|
-| **SERVERLESS** (Terraform: set `compute_mode = "SERVERLESS"` explicitly; omitting it creates a classic-capable workspace) | Serverless SQL warehouses, serverless job compute, serverless notebooks | Classic clusters (no worker environments) | POCs, customers who only need serverless, regulated serverless-only mandates |
+| **SERVERLESS** | Serverless SQL warehouses, serverless job compute, serverless notebooks | Classic clusters (no worker environments) | POCs, customers who only need serverless, regulated serverless-only mandates |
 | **HYBRID** | Classic clusters + serverless | — | Production with classic-cluster requirements, custom init scripts, jobs needing specific node types, dbt-on-classic |
 
-**In Terraform, the provider only accepts `compute_mode = "SERVERLESS"`** (databricks provider 1.9x–1.145+: `expected compute_mode to be one of ["SERVERLESS"], got HYBRID`). So:
-- **Classic-capable (hybrid) workspace → omit `compute_mode`.** An omitted value creates a classic-capable workspace through `databricks_mws_workspaces`.
-- **Serverless-only workspace → `compute_mode = "SERVERLESS"`**, plus the `lifecycle` block below.
+**In Terraform the provider only accepts `compute_mode = "SERVERLESS"`** (`"HYBRID"` fails with `expected compute_mode to be one of ["SERVERLESS"]`):
+- **Classic-capable (hybrid) → omit `compute_mode`.**
+- **Serverless-only → `compute_mode = "SERVERLESS"` plus `lifecycle { ignore_changes = [cloud_resource_container] }`.** Without the lifecycle block a later plan can show the workspace as *must be replaced* and an apply recreates it. Always read the plan's replace count; never `-target` the workspace.
 
-(The account API / `databricks account workspaces create --json` does accept `"compute_mode": "HYBRID"`; that path is only for non-Terraform deployments.)
-
-**API-path default: not verified in this pass.** The Terraform behaviour above (unset means classic-capable) comes from the provider docs. On the account API path, send `compute_mode` explicitly and do not infer the default from Terraform.
-
-**SERVERLESS workspaces need `lifecycle { ignore_changes = [cloud_resource_container] }`.** Without it a later plan can show `databricks_mws_workspaces` as *must be replaced* (ForceNew on `cloud_resource_container`), and an apply — especially a `-target` apply — **recreates the workspace**. Always read the plan's replace count before applying; never `-target` the workspace module.
+The account API / `databricks account workspaces create --json` (non-Terraform only) accepts `"compute_mode": "HYBRID"`; send it explicitly there rather than relying on a default.
 
 ```hcl
 resource "databricks_mws_workspaces" "this" {
@@ -32,8 +28,7 @@ resource "databricks_mws_workspaces" "this" {
       project_id = var.google_project
     }
   }
-  # compute_mode: omit for a classic-capable (hybrid) workspace.
-  # For serverless-only, use the SERVERLESS example below.
+  # compute_mode omitted → classic-capable (hybrid). Serverless-only: see below.
 
   # network_id + private_access_settings_id for BYOVPC + PSC, omit for managed-VPC
   network_id                 = databricks_mws_networks.this.network_id
@@ -46,29 +41,13 @@ resource "databricks_mws_workspaces" "this" {
 }
 ```
 
-**Serverless-only example (Terraform).** Set `compute_mode` explicitly and keep the `lifecycle` block. Use the same `network_id` and `private_access_settings_id` as the pattern above if the workspace uses BYOVPC + PSC, or omit both for managed VPC.
+Serverless-only: add these lines to the same resource.
 
 ```hcl
-resource "databricks_mws_workspaces" "serverless" {
-  provider       = databricks.mws
-  account_id     = var.databricks_account_id
-  workspace_name = "${var.prefix}-ws"
-  location       = var.google_region
-  compute_mode   = "SERVERLESS"       # provider accepts only this value; omit for hybrid
-
-  cloud_resource_container {
-    gcp {
-      project_id = var.google_project
-    }
-  }
-
-  # network_id = databricks_mws_networks.this.network_id                              # BYOVPC only
-  # private_access_settings_id = databricks_mws_private_access_settings.this.private_access_settings_id  # PSC only
-
+  compute_mode = "SERVERLESS"
   lifecycle {
-    ignore_changes = [cloud_resource_container]   # without this, a later plan can force replacement
+    ignore_changes = [cloud_resource_container]
   }
-}
 ```
 
 **HYBRID is NOT free.** First HYBRID workspace creation in a project triggers lazy creation of the Databricks GCP service agent (`service-<projectnum>@gcp-sa-databricks.iam.gserviceaccount.com`). If your workspace-creator SA lacks `roles/iam.serviceAccountTokenCreator` on that service agent (or org policy blocks it), the workspace stays in `PROVISIONING` with no useful error. The Workspace Creator SA's `iam.roleAdmin` role (from `gcp-1-auth.md`) covers the IAM bootstrap; if you still see provisioning hangs, escalate via a Databricks ES ticket.
@@ -112,18 +91,11 @@ resource "google_compute_subnetwork" "ws" {
   ip_cidr_range = "10.10.0.0/23"
   private_ip_google_access = true
   # No secondary ranges: GCE-based compute uses the primary range only.
-
-  # VPC flow logs (off by default; enable for audit / network troubleshooting)
-  log_config {
-    aggregation_interval = "INTERVAL_5_SEC"
-    flow_sampling        = 0.5
-    metadata             = "INCLUDE_ALL_METADATA"
-  }
+  # Optional: add a log_config block to enable VPC flow logs (off by default).
 }
 
 # Required: allow all traffic between nodes inside the workspace subnet.
-# Do NOT name this db-<subnet-name>-ingress: Databricks creates and owns that exact rule at launch,
-# and a pre-created one breaks workspace launch (compute.firewalls.update errors).
+# Do NOT name it db-<subnet-name>-ingress (see gcp-3-gotchas.md).
 resource "google_compute_firewall" "intra_subnet" {
   name      = "${var.prefix}-intra-subnet"
   project   = var.google_project
@@ -163,8 +135,7 @@ Pair with Cloud NAT + Cloud Router for outbound (since BYOVPC subnets have no au
 | /19 | ~4000 |
 
 - Private Google Access **MUST** be enabled on the subnet — without it, compute nodes cannot reach `googleapis.com` and bootstrap fails.
-- The intra-subnet firewall rule above is required. Name it anything **except** `db-<subnet-name>-ingress` (Databricks owns that name; see `gcp-3-gotchas.md`).
-- Firewall rule names are **project-global**, and Databricks derives its rule name from the subnet name, so subnet names must be unique across regions within the project.
+- The intra-subnet firewall rule above is required. Naming rules (not `db-<subnet-name>-ingress`, unique subnet names per project) are in `gcp-3-gotchas.md`.
 - **Existing GKE-era workspaces:** if their networks still declare pod/service ranges, it is safe to leave the ranges on the subnet, but remove `pod_ip_range_name` / `service_ip_range_name` from new `databricks_mws_networks` configs.
 
 ### 3. BYO VPC + PSC (no public endpoints)

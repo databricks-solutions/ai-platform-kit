@@ -17,8 +17,6 @@ Map the customer's answers from the intake questions to these deployment types:
 
 **Default recommendation: Customer-managed VPC (BYOVPC)** with Secure Cluster Connectivity. This is the standard production setup. Escalate to private link only if the customer's answers indicate they need it.
 
-**Check available tiers before planning.** Some AWS Databricks accounts only offer ENTERPRISE: workspace creation with `pricing_tier = "PREMIUM"` fails with `Feature tier PREMIUM is unavailable ... available tiers: ENTERPRISE`. Confirm the account's tier in the account console up front, plan with the tier it actually offers, and tell the customer.
-
 ## AWS Permissions Pre-check
 
 Verify the customer has these permissions BEFORE writing any Terraform. If they don't, tell them exactly what's missing.
@@ -215,11 +213,10 @@ Not all AWS regions are supported by Databricks. Notable unsupported: **eu-north
 
 If using KMS CMK for workspace encryption, the key policy must also grant EC2/EBS permissions for cluster volume encryption. Add a statement allowing the account root principal `kms:CreateGrant`, `kms:Decrypt`, `kms:DescribeKey`, `kms:Encrypt`, `kms:GenerateDataKey*`, `kms:ReEncrypt*` with condition `kms:CallerAccount` = your account ID.
 
-There is no `reuse_key_for_cluster_volumes` argument in `databricks_mws_customer_managed_keys.aws_key_info` (only `key_arn`, `key_alias`, `key_region`) in current provider versions. A key registered with use case `STORAGE` covers both workspace storage and cluster EBS volumes; do not add the old flag.
+### Known provider/API quirks
 
-### IAM tag keys are case-insensitive (default_tags collisions)
-
-On IAM roles and users, tag keys are case-insensitive: `Owner` and `owner` in `default_tags` (or default_tags + resource `tags`) collide and one silently overwrites the other, causing perpetual diffs. Pick one casing per key. If an org auto-tagger adds tags out of band, add `ignore_tags { keys = [...] }` (or `key_prefixes`) to the `aws` provider so Terraform stops fighting it.
+- **ENTERPRISE-only accounts:** `pricing_tier = "PREMIUM"` fails with `Feature tier PREMIUM is unavailable ... available tiers: ENTERPRISE`; confirm the account's tier at intake and plan with it.
+- **IAM tag keys are case-insensitive:** `Owner` vs `owner` across `default_tags` / resource `tags` collide and cause perpetual diffs; pick one casing, and use the `aws` provider's `ignore_tags` for out-of-band auto-taggers.
 
 ### Workspace import limitation
 

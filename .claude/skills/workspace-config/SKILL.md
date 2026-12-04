@@ -50,12 +50,13 @@ Control what users can configure when creating clusters.
 
 Example restrictions: fix Spark version to a specific LTS release, allowlist specific node types, cap max_workers to prevent runaway costs.
 
-- **Range limits make attributes required.** A `range` on `num_workers` / `autoscale.max_workers` makes that attribute mandatory. If the policy allows both fixed-size and autoscaling clusters, set `"isOptional": true` on the `autoscale.*` (and `num_workers`) rules, or fixed-size clusters fail policy validation.
-- **Don't fix the same tag key in a policy and in the AWS workspace `custom_tags`.** Workspace tags that clash with a default tag get renamed (`x_` prefix, "tag was renamed due to a naming conflict with a default tag"); conflicting tags set by a policy do not auto-resolve and can make clusters invalid. Enforce each tag key in one place only.
-- **Policy-only compute / tag enforcement has two built-in escape hatches** to manage explicitly:
-  - New workspaces auto-create a **Serverless Starter Warehouse** (users have CAN_USE, no custom tags). Import it into Terraform and tag/restrict it, or delete it.
-  - The account-level **Personal Compute** setting is ON by default, so every user can create compute outside your custom policies. Disable or delegate it in the account console (Settings > Feature enablement), or override the built-in family: `databricks_cluster_policy { policy_family_id = "personal-vm", policy_family_definition_overrides = ... }`.
-- **`databricks_alert_v2.parent_path` must be `/Workspace/...`-prefixed** (e.g. `"/Workspace${databricks_directory.x.path}"`), otherwise apply fails with "Provider produced inconsistent result" (provider issue #5042).
+- **A `range` on `num_workers` / `autoscale.max_workers` makes that attribute required.** To allow both fixed-size and autoscaling clusters, set `"isOptional": true` on those rules.
+- **Enforce each tag key in one place:** don't fix the same key in a policy and in AWS workspace `custom_tags` (conflicting policy tags can make clusters invalid).
+
+**Known provider/API quirks:**
+- New workspaces auto-create a **Serverless Starter Warehouse** (users have CAN_USE, no tags): import and restrict it, or delete it, if policies must cover all compute.
+- Account-level **Personal Compute** is ON by default and bypasses custom policies: disable it (account console, Settings > Feature enablement) or override the `personal-vm` policy family.
+- `databricks_alert_v2.parent_path` must be `/Workspace/...`-prefixed, otherwise apply fails with "Provider produced inconsistent result".
 
 ## Secret scopes
 

@@ -94,9 +94,8 @@ resource "aws_s3_bucket_public_access_block" "metastore" {
 
 ### SSE-KMS / CMK-encrypted buckets
 
-- The UC IAM role's inline policy needs `kms:Decrypt`, `kms:Encrypt`, `kms:GenerateDataKey*` on the key ARN (drop the statement for SSE-S3 buckets). Without it, storage credential / external location validation fails on write.
-- The KMS key policy must also allow the UC role to use the key. Keep key administration (`kms:Create*`, `kms:Put*`, `kms:ScheduleKeyDeletion`, ...) in a separate statement for admin principals from the data-use statement for the UC role.
-- Metastore-level storage is no longer required; Databricks recommends catalog-level managed storage as the primary isolation unit. A storage-less metastore plus `MANAGED LOCATION` per catalog is a valid (preferred) design.
+- The UC IAM role needs `kms:Decrypt`, `kms:Encrypt`, `kms:GenerateDataKey*` on the key ARN, or storage credential / external location validation fails on write.
+- The KMS key policy must also allow the UC role; keep key administration in a separate statement for admin principals.
 
 ## Vending Machine Metastore
 
@@ -150,7 +149,7 @@ CREATE CATALOG stg MANAGED LOCATION 's3://<prefix>-catalog-stg/';
 CREATE CATALOG prod MANAGED LOCATION 's3://<prefix>-catalog-prod/';
 ```
 
-Use `CREATE CATALOG ... MANAGED LOCATION` (SQL), NOT `storage_root` in the REST API. (In Terraform, `databricks_catalog.storage_root` IS the managed location and is fine to use.) `MANAGED LOCATION` correctly ties the catalog to the external location path. Data lands in `s3://bucket/__unitystorage/catalogs/<uuid>/`.
+Use `CREATE CATALOG ... MANAGED LOCATION` (SQL), NOT `storage_root` in the REST API. In Terraform, `databricks_catalog.storage_root` is the managed location and is fine. `MANAGED LOCATION` correctly ties the catalog to the external location path. Data lands in `s3://bucket/__unitystorage/catalogs/<uuid>/`.
 
 **6. Grant access:**
 ```sql

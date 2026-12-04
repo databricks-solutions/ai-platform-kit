@@ -53,7 +53,7 @@ This governs *what gets changed*, not design choices. It is the default for inte
 
 These are the recommended production design. Apply them unless the user explicitly requests otherwise.
 
-- **One metastore per region, shared by all workspaces in that region** -- this is the recommended target state (not a hard API limit; some accounts hold many per region). A new workspace normally **attaches to the existing regional metastore**; it does not get its own. See the decision below.
+- **One metastore per region, shared by all workspaces in that region** -- the target state, not an API limit (some accounts hold many). A new workspace normally **attaches to the existing regional metastore**; see *Metastore decision* below.
 - **Self-managed metastore with own storage** -- deploy your own S3 bucket / ADLS container / GCS bucket. Never rely on vending machine for production.
 - **Per-environment catalogs with dedicated storage accounts/buckets** (MUST for multi-env). Each catalog (dev/stg/prod) gets its own storage account (ADLS) / S3 bucket / GCS bucket. This is not optional for production — it isolates blast radius, enables independent RBAC, and prevents cross-environment data leakage. Never share a single storage account across catalogs.
 - **Workspace binding** -- prod catalog only visible in prod workspace. Set `isolation_mode = "ISOLATED"` on the catalog, then bind with `databricks_workspace_binding`:
@@ -77,18 +77,14 @@ These are the recommended production design. Apply them unless the user explicit
 
 ## Metastore decision (do this at intake, before the plan)
 
-1. **Discover** the metastores in the target region (read-only):
-   `databricks account metastores list -o json | jq '.[] | select(.region=="<region>") | {metastore_id, name, owner, storage_root, created_at}'`
-   and, per candidate, its assignments: `databricks account metastore-assignments list <metastore_id>`.
-   Classify each:
-   - **Reuse candidate (healthy)** = self-managed: a customer-owned `storage_root` (the customer's bucket/container, not Databricks-managed default storage), a known owner, and workspace assignments. Only this kind is a reuse candidate for production.
-   - **Not a reuse candidate for production** = an auto-provisioned, vending-machine, or default metastore with no customer storage root. On GCP the auto-bound regional default is often one of these. Do not attach production workspaces to it, even when it is the only metastore in the region.
-   - **Orphan** = no assignments, no or broken storage root, unknown owner. Never reuse without the customer taking ownership.
-2. **Default: attach the new workspace to the customer's existing self-managed regional metastore.**
-   If there is exactly one reuse candidate, recommend it: show its name + id and confirm with the customer. If the only metastore in the region is not a reuse candidate, go to item 3. In Terraform, do **not** declare a `databricks_metastore` resource; reference the existing id (variable or `data "databricks_metastore"`) in `databricks_metastore_assignment`. The new catalogs still get their own storage (external location / catalog `storage_root`), so blast-radius isolation is unchanged.
-3. **Create a dedicated metastore only when** (a) the region has no reuse candidate, (b) the customer explicitly wants isolation (separate tenant, compliance boundary), or (c) the environment instructions say so -- e.g. a demo/sandbox account full of unrelated metastores where each deployment must be self-contained and torn down. Name it `<prefix>-metastore-<region>` (+ any unique suffix the environment requires) and state the reason in the plan.
-4. **Several candidates or only orphans:** never pick one silently, and never attach to whichever comes back first from `list`. Show the candidates and ask the customer which to use, or recommend a dedicated metastore (see item 3). Never reuse an orphan without the customer taking ownership of it.
-5. **In a Terraform deployment, never fix a metastore assignment with the CLI or a raw API call** (`metastore-assignments create|update`). It is Terraform state (`databricks_metastore_assignment`); if it lands wrong, fix the Terraform and re-apply. Cloud-specific propagation gotchas (GCP especially: new workspaces auto-bind to the account's default regional metastore) are in the cloud file.
+1. **Discover** (read-only): `databricks account metastores list -o json | jq '.[] | select(.region=="<region>") | {metastore_id, name, owner, storage_root, created_at}'`, plus `databricks account metastore-assignments list <metastore_id>` per candidate. Classify:
+   - **Reuse candidate** = self-managed: customer-owned `storage_root`, known owner, workspace assignments.
+   - **Not for production** = auto-provisioned / vending-machine / default metastore without customer storage (on GCP the auto-bound regional default is often one), even if it is the only one.
+   - **Orphan** = no assignments, missing or broken storage root, unknown owner. Reuse only after the customer takes ownership.
+2. **Default: attach to the existing self-managed regional metastore.** One reuse candidate: show its name + id and confirm. In Terraform, do not declare `databricks_metastore`; pass the existing id to `databricks_metastore_assignment`. New catalogs still get their own storage, so isolation is unchanged.
+3. **Dedicated metastore only when** the region has no reuse candidate, the customer wants isolation (tenant / compliance boundary), or the environment instructions say so (e.g. a sandbox account where each deployment must be self-contained). Name it `<prefix>-metastore-<region>` and state the reason in the plan.
+4. **Several candidates or only orphans:** never pick silently or take the first `list` result. Show them and ask, or recommend dedicated.
+5. **Never fix a Terraform-managed assignment with the CLI or raw API**; fix the Terraform and re-apply. Cloud propagation gotchas (GCP auto-bind) are in the cloud file.
 
 ## Workflow: UC via Terraform
 

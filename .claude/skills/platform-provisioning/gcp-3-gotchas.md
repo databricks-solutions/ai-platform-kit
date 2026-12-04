@@ -1,6 +1,6 @@
 # GCP — Gotchas
 
-Sharp edges that have bitten real deploys. Each one is a real finding from stress runs or field engagements.
+Sharp edges that have bitten real deploys.
 
 ## `custom_tags` is AWS-only on `databricks_mws_workspaces`
 
@@ -68,27 +68,20 @@ They are SEPARATE identities with separate emails. You must grant bucket IAM to 
 
 ## New workspaces auto-bind to the default regional metastore
 
-Not a rare race: on GCP a new workspace is bound **at creation** to the account's metastore in that region (often an auto-provisioned default). If you then assign a different metastore, the workspace-side view lags by 1–3 minutes, and workspace-level UC resources created in that window fail (`Storage Credential … does not exist`, `metastore_id must be … equal to the metastore id assigned to the workspace`).
+On GCP a new workspace is bound **at creation** to the account's metastore in that region. Assigning a different one takes 1–3 minutes to reach the workspace, and workspace-level UC resources created in that window fail (`Storage Credential … does not exist`, `metastore_id must be … equal to the metastore id assigned to the workspace`). Which metastore to use: *Metastore decision* in `../unity-catalog-setup/SKILL.md`. The Terraform gate and rules (no CLI reassignment, no `-target`): `../unity-catalog-setup/GCP.md`.
 
-- Which metastore to use (attach to the existing one by default, dedicated only when justified) → `../unity-catalog-setup/SKILL.md` → *Metastore decision*.
-- The pure-Terraform gate (`time_sleep` + `data "databricks_current_metastore"` postcondition, with every workspace-level UC resource depending on it) → `../unity-catalog-setup/GCP.md`.
-- Never reassign with `databricks account metastore-assignments update`; never `-target` the assignment. Re-apply.
+## Firewall naming: not `db-<subnet-name>-ingress`, and names are project-global
 
-## Do not pre-create the `db-<subnet-name>-ingress` firewall rule
-
-Databricks creates and owns a firewall rule with exactly this name when it launches a BYO VPC workspace. If Terraform pre-creates a rule with the same name, workspace launch fails with `compute.firewalls.update` errors. Name your own intra-subnet rule something else (e.g. `${var.prefix}-intra-subnet`, see `gcp-2-deploy.md`).
-
-Firewall names are **project-global**, not per region: two subnets with the same name in different regions of one project collide on the Databricks rule. Keep subnet names unique across regions.
+Databricks creates and owns a firewall rule named `db-<subnet-name>-ingress` when it launches a BYO VPC workspace; pre-creating one in Terraform makes launch fail with `compute.firewalls.update` errors. Name your intra-subnet rule something else (e.g. `${var.prefix}-intra-subnet`). Firewall names are project-global, so subnet names must be unique across regions in a project.
 
 ## Failed workspace launch leaves `databricks_mws_networks` "in use"
 
-After a failed workspace launch, the network configuration stays attached to the failed workspace and a retry errors with the network being `in use by another workspace`. Replace it together with the retry instead of reusing it:
+After a failed launch the network configuration stays attached to the failed workspace, and a retry errors with `in use by another workspace`. Replace it with the retry (use your own resource address), through the approval gate and only after reviewing a plan that shows the replacement:
 
 ```bash
-terraform apply -replace=databricks_mws_networks.byovpc
+terraform plan -out=tfplan -replace=databricks_mws_networks.byovpc
+terraform apply tfplan
 ```
-
-(Use your own resource address.)
 
 ## GCS label-value character restrictions
 
