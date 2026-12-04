@@ -50,31 +50,9 @@ Fetch from these at runtime for GCP Terraform patterns, in this order:
 
 ## Supported GCP regions
 
-Not every GCP region that exists is a Databricks region. Check the requested region against this list before you write HCL or confirm it with the customer. Source: Databricks docs, "Supported regions" for GCP (`https://docs.databricks.com/gcp/en/resources/supported-regions`, page last updated Oct 21, 2026, as fetched on 2026-12-02). Re-check the docs page if the date is old.
+Not every GCP region is a Databricks region; check before you write HCL. Supported (source: `https://docs.databricks.com/gcp/en/resources/supported-regions`, re-check if stale): `asia-northeast1` (Tokyo), `asia-south1` (Mumbai), `asia-southeast1` (Singapore), `australia-southeast1` (Sydney), `europe-west1` (Belgium), `europe-west2` (London), `europe-west3` (Frankfurt), `me-central2` (Dammam), `northamerica-northeast1` (Montréal), `southamerica-east1` (São Paulo), `us-central1` (Iowa), `us-east1` (South Carolina), `us-east4` (Virginia), `us-west1` (Oregon), `us-west4` (Nevada).
 
-| Region ID | Location |
-|---|---|
-| `asia-northeast1` | Tokyo, Japan |
-| `asia-south1` | Mumbai, India |
-| `asia-southeast1` | Singapore |
-| `australia-southeast1` | Sydney, Australia |
-| `europe-west1` | Belgium, Europe |
-| `europe-west2` | England, Europe |
-| `europe-west3` | Frankfurt, Germany |
-| `me-central2` | Dammam, Saudi Arabia |
-| `northamerica-northeast1` | Montréal, Canada |
-| `southamerica-east1` | São Paulo, Brazil |
-| `us-central1` | Iowa, US |
-| `us-east1` | South Carolina, US |
-| `us-east4` | Virginia, US |
-| `us-west1` | Oregon, US |
-| `us-west4` | Nevada, US |
-
-**Not supported: `europe-west4` (Netherlands).** Customers who ask for it need a different region. For EU residency, the nearest supported options are `europe-west3` (Frankfurt), `europe-west1` (Belgium), or `europe-west2` (London). Confirm with the customer which one meets their residency rules before you write HCL.
-
-Notes from the same page:
-- Some features are available only in a subset of regions. Check the Databricks feature-limits page before you rely on a feature in a region.
-- Some regions do not support GPU instance types. Check GCP's GPU region list before you request GPU node types.
+**Not supported: `europe-west4` (Netherlands).** For EU residency offer `europe-west3`, `europe-west1` or `europe-west2` and confirm which meets the customer's rules. Some features and GPU types exist only in a subset of regions; check before relying on them.
 
 Provider + product docs:
 

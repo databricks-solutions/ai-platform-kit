@@ -53,8 +53,8 @@ Ask these questions before deploying. Use plain language — the customer may no
 
 **1. Cloud and region**
 > "Which cloud are you on (Azure / AWS / GCP) and what region should the workspace go in?"
-- Check the requested region against the supported-region list before confirming it. GCP: the "Supported GCP regions" section in `GCP.md` (e.g. europe-west4 is NOT supported). AWS: the supported-region notes in `AWS.md`. If the region is unsupported, say so and offer the nearest supported option. Do not write HCL for an unsupported region.
-- Then ask about residency: "Must the data stay in this region or country?" If yes, record it as a requirement. It also rules out cross-region replication: on Azure use LRS/ZRS storage, not GRS/RA-GRS (they copy to the paired region); on GCS use a regional bucket, not multi/dual-region; on S3 add no cross-region replication. Say this in the plan.
+- Check the region is a supported Databricks region (GCP: "Supported GCP regions" in `GCP.md`; AWS/Azure: the Databricks supported-regions docs page). If not, offer the nearest supported one; write no HCL for it.
+- Ask: "Must the data stay in this region or country?" If yes, record it and rule out cross-region replication in the plan: Azure LRS/ZRS (not GRS/RA-GRS), regional GCS buckets (not multi/dual-region), no S3 cross-region replication.
 
 **2. New or existing Databricks account?**
 > "Do you already have a Databricks account, or do we need to set one up from scratch?"
@@ -70,12 +70,11 @@ Ask these questions before deploying. Use plain language — the customer may no
 - Production → VNet/VPC injection, proper IAM, encryption, monitoring
 
 **4a. Cost and budget** (always ask)
-> "What's the expected monthly spend or budget for this workspace? Do you want guardrails on compute — for example, a cap on cluster size, auto-termination on idle clusters, warehouse sizing and auto-stop, and budget tags so usage can be attributed to a cost center?"
-- Record the answer as agreed requirements (see the pre-handover check in Step 6).
-- Default guardrails to propose if the customer has no preference: cluster policy with max_workers cap and autotermination_minutes; SQL warehouses with auto_stop_mins set (not 0); `custom_tags` on compute and warehouses; a budget policy (`databricks_budget_policy`, account-level) if they want usage attributed to a budget.
-- Budget policies need the account **Billing admin** role on the deployer in addition to account admin. Without it the apply fails with "missing CreateBudgetPolicyPermission". Check before planning one. Granting it is a prerequisite, not part of the deployment: an account admin grants it in the account console. Never grant it with `databricks account access-control update-rule-set` or another CLI/API call. In Terraform, `databricks_access_control_rule_set` on `accounts/<account_id>/ruleSets/default` is authoritative: it replaces every existing grant in that rule set, so use it only when Terraform already owns that rule set.
-- `databricks_budget` `filter` is immutable, but the provider plans a change as an in-place update that the API rejects ("Budget filter cannot be changed"). Apply a filter change with `terraform apply -replace=databricks_budget.<name>`; it recreates the budget and its alert history. Get the filter agreed before the first apply.
-- Do not guess a dollar figure. If they give no budget, record "no budget given" and say so in the handover.
+> "What's the expected monthly spend or budget? Do you want compute guardrails: a cluster size cap, auto-termination, warehouse auto-stop, and cost-center tags?"
+- Record the answers as agreed requirements. Defaults if no preference: cluster policy with a `max_workers` cap and `autotermination_minutes`; warehouses with `auto_stop_mins` > 0; `custom_tags` on compute; `databricks_budget_policy` if they want usage attributed to a budget.
+- **Billing admin prerequisite:** budget policies need the account **Billing admin** role on the deployer as well as account admin, or the apply fails with `missing CreateBudgetPolicyPermission`. An account admin grants it in the account console before deployment; never via CLI/API. `databricks_access_control_rule_set` on `accounts/<account_id>/ruleSets/default` is authoritative (it replaces every grant in that rule set), so use it only if Terraform already owns that rule set.
+- **`databricks_budget` `filter` is immutable**, but the provider plans a change in place and the API rejects it (`Budget filter cannot be changed`). Agree the filter before the first apply; change it with `terraform apply -replace=databricks_budget.<name>` (recreates the budget and its alert history).
+- No budget given → record that; don't guess a figure.
 
 **Round 2: Security and networking** (ask for production; skip or use defaults for POC)
 
@@ -86,16 +85,13 @@ Ask these questions before deploying. Use plain language — the customer may no
 > - **Fully private**: Everything is private — web UI, API, and backend. You'll need VPN or ExpressRoute/DirectConnect to access the workspace at all.
 > - **Fully private + data exfiltration protection**: Maximum lockdown. Prevents any data from leaving through the Databricks control plane. Requires Enterprise tier.
 
-**5a. Outbound (egress) restriction** (ask separately for classic and serverless compute)
-> "Must outbound internet access from the workspace be restricted to an allowlist? Two places this applies: your own clusters (classic compute) and Databricks-run serverless compute. Should both be restricted?"
-- Yes → restrict BOTH paths (classic: firewall / egress allowlist on the VPC/VNet; serverless: network policy). Patterns are in `private-networking`. Restrict serverless only if the customer explicitly chooses serverless-only.
-- Record the answer per path (restricted / open) and the allowlist destinations. It is checked in Step 6.
+**5a. Outbound (egress) restriction**
+> "Must outbound internet access be restricted to an allowlist, for your own clusters (classic compute), for Databricks serverless compute, or both?"
+- Yes → restrict both paths (classic: firewall / egress allowlist; serverless: network policy; see `private-networking`) unless the customer explicitly picks one. Record each path (restricted / open) and the allowlist.
 
 **6. Encryption requirements**
 > "Do you need to manage your own encryption keys for data at rest? (If you're not sure, the default Databricks-managed encryption is fine for most use cases.)"
-- Yes → need Customer Managed Keys (CMK), requires Enterprise tier. Then ask which data the keys must cover:
-  > "Your own keys can cover: (a) Unity Catalog data storage, (b) workspace storage (DBFS root / workspace bucket), (c) compute managed disks, (d) managed services (notebooks, queries, secrets in the control plane). Which do you need?"
-- Record the chosen scope item by item. Each chosen item is a separate requirement in Step 6.
+- Yes → need Customer Managed Keys (CMK), requires Enterprise tier. Ask which scope: (a) Unity Catalog storage, (b) workspace storage (DBFS root / workspace bucket), (c) compute managed disks, (d) managed services (notebooks, queries, secrets). Record each chosen item as its own requirement.
 - No / not sure → use default encryption
 
 **7. IP restrictions**
@@ -106,8 +102,8 @@ Ask these questions before deploying. Use plain language — the customer may no
 
 If yes, also ask:
 > "Which network will run future Terraform changes and admin access?"
-- This decides how the temporary deployer entry (`deployer_temp`) is removed: from that network in the final apply, or handed over as an open runbook step if the deployer cannot reach the workspace afterwards. Record which.
-- No back-end PrivateLink → tell the customer the classic compute NAT egress IP must be on the list, or clusters cannot reach the workspace. Add it.
+- The deployer's temporary allow entry (`deployer_temp`) stays through verification. Afterwards it is removed from that network, or handed over as a runbook step if the deployer can't reach the workspace. Record which.
+- No back-end PrivateLink → add the classic compute NAT egress IP to the list, or clusters cannot reach the workspace. Tell the customer.
 
 **8. Compliance requirements**
 > "Are there any compliance frameworks you need to meet — like HIPAA, PCI-DSS, FedRAMP, or internal security policies? This affects which features and tier we need."
@@ -115,17 +111,8 @@ If yes, also ask:
 - No → standard setup
 
 **8b. Workspace hardening baseline** (propose, don't quiz)
-> "I recommend a standard hardening baseline. Tell me if you want to skip any item:
-> - Personal access tokens expire after at most 90 days
-> - Detailed (verbose) audit logs on
-> - Workspace admins can't create tokens for or run jobs as other users
-> - Legacy Hive metastore access off (we're using Unity Catalog only)
-> - Downloading query results off, if the data is sensitive
-> - A baseline cluster policy that only allows Unity Catalog-enabled clusters
-> - The Unity Catalog metastore owned by an admin group, not a person"
-- Each confirmed item is an agreed requirement; each opt-out is recorded with the customer's reason.
-- POC: apply the defaults without asking, and state them in the handover.
-- Implementation (conf keys, policy JSON): `workspace-config/SKILL.md` "Baseline hardening".
+> "I recommend a standard hardening baseline: personal access tokens expire within 90 days; verbose audit logs on; workspace admins can't create tokens for or run jobs as other users; legacy Hive metastore access off (Unity Catalog only); query result downloads off if the data is sensitive; a cluster policy that allows only Unity Catalog-enabled clusters; the metastore owned by an admin group, not a person. Want to skip any item?"
+- Confirmed items are agreed requirements; record opt-outs with the reason. POC: apply the defaults and state them in the handover. Implementation: `workspace-config/SKILL.md` "Baseline hardening".
 
 **Round 3: Data governance** (always ask)
 
@@ -138,10 +125,10 @@ If yes, also ask:
 **11. Tags** (ask once)
 > "Any required tags for your cloud resources (e.g., owner, cost-center, environment)? I'll apply them to everything."
 
-**Pricing tier — derive from requirements, then confirm with the customer (the single copy of this logic; `gcp-3-gotchas.md` links here):**
-- Derive the tier from the answers above. Need private link, CMK, IP ACLs, or compliance (ESC)? → **Enterprise**. Otherwise → **Premium** (still includes Unity Catalog). On Azure the Terraform `sku` is still `"premium"`; "Enterprise" is account-level licensing, not a Terraform SKU value. See AZURE.md.
-- Tell the customer the derived tier AND its cost implication: Enterprise adds the security features listed above and is typically priced higher than Premium. The actual rate depends on their contract, so confirm the exact cost with their account team. Then ask them to confirm the tier ("Premium or Enterprise, OK?"). Record the confirmed answer.
-- Some accounts only offer ENTERPRISE (seen on GCP). If the account rejects PREMIUM, or the API creates a different tier than the one confirmed, STOP and report it to the customer. Do not silently accept the other tier. Get a decision before continuing.
+**Pricing tier — derive, then confirm with the customer:**
+- Private link, CMK, IP ACLs, or compliance (ESC) → **Enterprise**; otherwise **Premium** (includes Unity Catalog). On Azure the Terraform `sku` stays `"premium"`; Enterprise is account-level licensing (see AZURE.md).
+- Tell the customer the tier and that Enterprise is typically priced higher (exact rate: their account team), then get their confirmation and record it.
+- If the account rejects PREMIUM (some GCP accounts offer only ENTERPRISE) or creates a different tier than confirmed, stop and get the customer's decision. Never silently accept or downgrade.
 
 **Permissions pre-check — verify after intake, before deploying:**
 Once you know the cloud (read the cloud-specific file AWS.md/AZURE.md/GCP.md), verify the customer has the required permissions for their chosen deployment type. If they don't, tell them exactly what's missing before proceeding.
@@ -244,31 +231,26 @@ Run `terraform apply` only after the customer confirms the plan. Monitor for err
 
 ### Step 6: Show results and configure CLI access
 
-**Pre-handover requirements check (MANDATORY before you report "done").** Modelled on the Post-UC Checklist in `unity-catalog-setup/SKILL.md`. Build the list from everything the customer stated or approved during intake and planning. Then, for each item, name the deployed resource or setting that satisfies it and how you verified it (a read-back via API, CLI, or a test). If it is not met, mark it NOT MET and give the reason.
+**Pre-handover requirements check (MANDATORY before you report "done").** List every requirement the customer stated or approved during intake and planning. Fill in this table for each, add a Status column (MET / NOT MET with the reason), and include it in the handover. Verify by API/CLI read-back or a test.
 
-| # | Requirement (as agreed) | Deployed resource / setting | Verified how | Status |
-|---|---|---|---|---|
-| 1 | Network: VNet/VPC injection, no public IP (SCC), or private connectivity (PL/PSC) | `databricks_mws_networks`, `databricks_mws_private_access_settings`, VPC endpoints / PSC | Workspace read-back; network config matches | MET / NOT MET |
-| 2 | Public access (on/off) | `databricks_mws_private_access_settings` `public_access_enabled` (AWS default false, GCP default true; set it explicitly) | Read back the private access settings object | MET / NOT MET |
-| 3 | IP access list (customer-specified CIDRs) | `databricks_ip_access_list` + `databricks_workspace_conf` `enableIpAccessLists = "true"` | List IP access lists; confirm enforcement is on; classic NAT egress IP present (no back-end PrivateLink); `deployer_temp` removed from the agreed network, OR reported as NOT done with the runbook step | MET / NOT MET |
-| 3a | Egress restriction (per path agreed in Q5a) | Classic: firewall / egress allowlist; serverless: network policy (see `private-networking`) | Test BOTH restricted paths: an allowlisted destination succeeds, a non-allowlisted one is blocked | MET / NOT MET |
-| 4 | CMK / encryption at rest (each scope chosen in Q6) | `databricks_mws_customer_managed_keys` (`use_cases`: `MANAGED_SERVICES` and/or `STORAGE`), UC storage bucket/container encryption | Read back the key on each chosen item: UC storage, workspace storage, managed disks, managed services. One line per item | MET / NOT MET |
-| 5 | Compliance profile (ESC / CSP / HIPAA / etc.) | `enhanced_security_compliance` block | Read back compliance settings | MET / NOT MET |
-| 6 | Audit logging / log delivery | `databricks_mws_log_delivery` (`log_type` audit logs) | Read back log delivery config and confirm a log file lands | MET / NOT MET |
-| 7 | Token lifetime / token policy | `databricks_workspace_conf` `maxTokenLifetimeDays` (and `enableTokensConfig` if tokens are disabled) | Read back workspace conf | MET / NOT MET |
-| 8 | Grants model (group-only UC grants, human admins granted on UC objects) | `databricks_grants` per securable, account-level groups | Read back grants; a human-admin member can see the catalog | MET / NOT MET |
-| 9 | Identity access (workspace entitlements per group/SP) | `databricks_mws_permission_assignment` (depends on `databricks_metastore_assignment`) + `databricks_entitlements` on account groups | Member login / SP call succeeds without 403 (see `identity-governance`) | MET / NOT MET |
-| 10 | Region / data residency | Workspace region | Confirm region is on the supported list and matches the customer's residency requirement | MET / NOT MET |
-| 11 | Pricing tier (confirmed with customer) | Workspace `pricing_tier` | Read back the tier the API actually created and compare with the confirmed tier | MET / NOT MET |
-| 12 | Cost guardrails (cluster policy caps, auto-termination, warehouse auto-stop, budget policy / tags) | `databricks_cluster_policy`, `databricks_sql_endpoint` (`auto_stop_mins`), `databricks_budget_policy` (`custom_tags`) | Read back policy definitions and warehouse settings | MET / NOT MET |
-| 13 | Tags (customer-required) | `custom_tags` / provider default tags on cloud resources | Read back tags on the workspace and a sample of resources | MET / NOT MET |
-| 14 | Hardening baseline (each item confirmed in Q8b) | `databricks_workspace_conf` keys, cluster policy, metastore `owner` (see `workspace-config` "Baseline hardening") | Read back each conf key and the policy / owner. One line per item; opt-outs listed with reason | MET / NOT MET |
+| # | Requirement (as agreed) | Deployed resource / setting | Verified how |
+|---|---|---|---|
+| 1 | Network (Q5): VNet/VPC injection, SCC, PL/PSC, public access on/off | `databricks_mws_networks`, VPC endpoints / PSC, `public_access_enabled` on private access settings (set explicitly: AWS default false, GCP default true) | Read back workspace, network and private access settings |
+| 2 | IP access list (Q7) | `databricks_ip_access_list` + `enableIpAccessLists = "true"` | List entries; enforcement on; NAT egress IP present if no back-end PrivateLink. `deployer_temp` is kept through verification; after it, record it removed, or NOT DONE with the runbook step |
+| 3 | Egress restriction (Q5a, per path) | Classic: egress allowlist; serverless: network policy | Per restricted path: an allowlisted destination works, another is blocked |
+| 4 | CMK (Q6, one line per scope item) | `databricks_mws_customer_managed_keys` (`use_cases`), UC storage encryption | Read back the key on each chosen item |
+| 5 | Compliance profile (Q8) | `enhanced_security_compliance` | Read back compliance settings |
+| 6 | Audit log delivery | `databricks_mws_log_delivery` | Read back config; a log file lands |
+| 7 | Grants model | `databricks_grants` to account groups; human admins granted | Read back grants; a human-admin member sees the catalog |
+| 8 | Identity access | `databricks_mws_permission_assignment` + `databricks_entitlements` (see `identity-governance`) | Member / SP call succeeds without 403 |
+| 9 | Region / residency (Q1) | Workspace region, storage replication | Supported region; matches residency |
+| 10 | Pricing tier | `pricing_tier` | API value matches the confirmed tier |
+| 11 | Cost guardrails and tags (Q4a, Q11) | Cluster policy, `auto_stop_mins`, `databricks_budget_policy`, `custom_tags` / provider default tags | Read back policies, warehouses, and tags on the workspace and sample resources |
+| 12 | Hardening baseline (Q8b, one line per item) | `workspace-config` "Baseline hardening" resources, metastore `owner` | Read back each setting; opt-outs listed with reason |
 
 Rules:
-- **Never silently drop an agreed requirement.** If a requirement was agreed but cannot be deployed, it is NOT MET. Do not omit the row.
-- **Tell the customer every NOT MET row** with the reason, and ask how to proceed (fix now, accept the gap in writing, or defer). Do not describe the workspace as complete while any row is NOT MET without their decision.
-- A row marked "not applicable" must say why (for example, "no IP list requested").
-- Include the completed table in the handover output.
+- **Never drop an agreed requirement.** If it can't be deployed, it is NOT MET. A "not applicable" row says why.
+- **Tell the customer every NOT MET row** with the reason and ask: fix now, accept the gap in writing, or defer. Don't call the workspace complete without their decision.
 
 Display prominently:
 - **Workspace URL** (the most important output)
@@ -323,7 +305,7 @@ Run the verification workflow below: create 3 test notebooks, launch them in par
 5. When combining features from multiple templates (e.g., the field-repo VNet-injection scenario + CMK from SRA), pull the specific resource blocks and merge them
 6. Bake in gotchas from the cloud-specific files (AZURE.md, AWS.md, GCP.md)
 
-**Why this is mandatory:** These repos contain production-tested patterns that handle edge cases (CMK DES access policies, NSG delegation, two-phase deploys, conditional firewall routing) that are easy to miss when writing from scratch. In stress testing, agents that skipped template fetching had a 3x higher failure rate than those that started from templates.
+**Why this is mandatory:** These repos contain production-tested patterns that handle edge cases (CMK DES access policies, NSG delegation, two-phase deploys, conditional firewall routing) that are easy to miss when writing from scratch.
 
 Do NOT write Terraform from memory. Always start from reference code.
 
@@ -482,9 +464,9 @@ Submit all 3 as one-time job runs (`POST /api/2.1/jobs/runs/submit`), poll for c
 | `Failed storage configuration validation checks: Access Denied` (AWS) | S3 bucket missing policy for Databricks E2 account | Add bucket policy granting `arn:aws:iam::414351767826:root` S3 access + set `BucketOwnerPreferred` |
 | `Authentication failed` on workspace token creation (AWS) | U2M auth cannot create PATs via MWS API | Remove `token {}` block, use profile-based workspace auth |
 | `invalid_client` on Databricks OAuth (AWS) | SP secret obfuscated (`dose` prefix) or expired | Use U2M auth (`databricks auth login`) or original non-obfuscated SP secret |
-| `Permission assignment APIs are not available for this workspace` | `databricks_mws_permission_assignment` ran before the workspace had a metastore (it is the identity-federation API) | Add `depends_on = [databricks_metastore_assignment.this]` and re-apply. Do not remove the resource |
-| `missing CreateBudgetPolicyPermission` on `databricks_budget_policy` | Deployer is account admin but not Billing admin | An account admin grants Billing admin in the account console (not the CLI), then re-apply |
-| `Budget filter cannot be changed` on apply | `filter` is immutable; the provider planned an in-place update | Re-apply with `-replace=databricks_budget.<name>` after the customer confirms the budget is recreated |
+| `Permission assignment APIs are not available for this workspace` | `databricks_mws_permission_assignment` ran before the metastore assignment | Add `depends_on = [databricks_metastore_assignment.this]` and re-apply; keep the resource (see `identity-governance`) |
+| `missing CreateBudgetPolicyPermission` on `databricks_budget_policy` | Deployer lacks Billing admin | See intake Q4a |
+| `Budget filter cannot be changed` on apply | `filter` is immutable | See intake Q4a (`-replace`, after the customer agrees to recreate the budget) |
 | Terraform state lock (`Error acquiring the state lock`) | Concurrent terraform process or stale lock | Wait for other process, or delete `.terraform.tfstate.lock.info` if stale |
 
 ## Cross-links

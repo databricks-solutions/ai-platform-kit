@@ -43,7 +43,7 @@ If using KMS CMK for workspace encryption, the key policy must also grant EC2/EB
 
 A workspace becomes Identity-Federation-enabled the moment a `databricks_metastore_assignment` is applied to it (for accounts created after 2023-11-08, this is the default; older accounts must opt in via account console). IF flips two API behaviours:
 
-- `databricks_mws_permission_assignment` IS the identity-federation API. It succeeds once `databricks_metastore_assignment` exists (four stress-test trials). If it runs before the assignment, it fails with `"Permission assignment APIs are not available for this workspace"`. Fix: `depends_on = [databricks_metastore_assignment.this]`. Do NOT remove the resource. Account-admin SPs also resolve as workspace admin via IF.
+- `databricks_mws_permission_assignment` → fails with `"Permission assignment APIs are not available for this workspace"` until the metastore assignment exists, succeeds after. Add `depends_on = [databricks_metastore_assignment.this]`; don't remove the resource (see `identity-governance/SKILL.md`).
 - Account-level groups (created via `databricks_group` w/ account-level provider) → auto-sync to the workspace's principal table; you can grant them workspace-level resources via `databricks_permissions`.
 
 The SRA `aws/tf/main.tf` orders modules so `unity_catalog_metastore_assignment` runs *before* any workspace-level catalog ops — this is intentional, so IF is on before workspace-level resources are touched.
@@ -63,7 +63,7 @@ When you create an account-level group via Terraform and immediately try to gran
 
 ## Account SDK `workspace_assignment.update` needs the metastore assignment first
 
-If you find yourself outside the SRA happy-path and need to grant workspace ADMIN to an SP imperatively (e.g. recovering a workspace whose Terraform state is lost), the `ac.workspace_assignment.update(workspace_id, principal_id, [WorkspacePermission.ADMIN])` Python SDK call is the documented escape hatch. It uses the same permission-assignment API as the Terraform resource, so it needs the metastore assignment to exist first; before that it returns `"Permission assignment APIs are not available"`. Other paths: (i) make the SP an Account Admin (then it implicitly has workspace admin everywhere), or (ii) browser-based `databricks auth login --host <ws-url>` for U2M.
+To grant workspace ADMIN to an SP imperatively (e.g. Terraform state lost), `ac.workspace_assignment.update(workspace_id, principal_id, [WorkspacePermission.ADMIN])` is the escape hatch. It uses the same API as the Terraform resource, so it needs the metastore assignment first. Alternatives: make the SP an Account Admin, or use U2M (`databricks auth login --host <ws-url>`).
 
 ## IAM cross-account policy is missing `ec2:DescribeVpcAttribute`
 
@@ -75,7 +75,7 @@ After updating an IAM trust policy via `null_resource` + AWS CLI (e.g. to add th
 
 ## Storage credential creation requires the SP to have rights on the metastore
 
-When the deploy SP is *not* a metastore owner and *not* an account admin, `databricks_storage_credential` creation fails with auth errors. Don't make the SP the metastore owner: the owner must be an admin group (see `unity-catalog-setup/SKILL.md`). Put the SP in that admin group, or grant it `CREATE_STORAGE_CREDENTIAL` / `CREATE_EXTERNAL_LOCATION` on the metastore with `databricks_grants`. Both are Terraform changes; no SDK or CLI ownership transfer. An account-admin SP from the canonical pattern (see `aws-1-auth.md`) needs neither.
+When the deploy SP is neither a metastore owner nor an account admin, `databricks_storage_credential` creation fails with auth errors. Don't make the SP the owner (the owner is an admin group, see `unity-catalog-setup/SKILL.md`): add the SP to that group, or grant it `CREATE_STORAGE_CREDENTIAL` / `CREATE_EXTERNAL_LOCATION` on the metastore with `databricks_grants`. An account-admin SP (see `aws-1-auth.md`) needs neither.
 
 ## IAM propagation delay (cross-account role creation)
 
@@ -156,7 +156,3 @@ Route 53 private hosted zones must be scoped to the workspace FQDN only (e.g., `
 ## Full Private Link: PAS immutability
 
 Private Access Settings (PAS) cannot be modified after creation. To change `public_access_enabled`, create a new PAS and update the workspace to use it. Workspace re-provisioning takes 1-2 minutes when switching PAS.
-
-## Budget policy needs Billing admin; budget filter is immutable
-
-`databricks_budget_policy` fails with `missing CreateBudgetPolicyPermission` unless the deployer has the account **Billing admin** role as well as account admin. `databricks_budget` `filter` cannot be updated in place: a change (the provider plans it in place and the API rejects it; use `-replace`) forces replace. Agree the filter before the first apply.

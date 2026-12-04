@@ -100,7 +100,7 @@ Deleting a workspace puts the name in a `BANNED` state for approximately **1 hou
 
 ## PREMIUM vs ENTERPRISE tier availability
 
-`pricing_tier = "PREMIUM"` may be unavailable in some GCP Databricks subscriptions (only ENTERPRISE offered). The tier logic (derive, then confirm with the customer) lives in one place: the "Pricing tier" section of `platform-provisioning/SKILL.md`. Follow it there. GCP-specific: if the account rejects PREMIUM, or the API creates a different tier than the confirmed one, report it and get a decision. Do NOT silently accept or downgrade. Read back the created `pricing_tier` and compare it with the confirmed tier before reporting done.
+`pricing_tier = "PREMIUM"` may be unavailable in some GCP Databricks subscriptions (only ENTERPRISE offered). Follow the "Pricing tier" rules in `SKILL.md` (derive, confirm, stop on a mismatch; never silently downgrade), and read back the created `pricing_tier` before reporting done.
 
 ## Customer ID intake check — project_id ≠ account_id
 

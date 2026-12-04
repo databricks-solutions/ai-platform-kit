@@ -109,7 +109,7 @@ Get a setting to see its current value. Set a setting to change it. Some setting
 
 ## Baseline hardening
 
-Propose this baseline at intake (platform-provisioning Round 2, "Q8b Workspace hardening baseline") and apply it unless the customer opts out. For POCs, apply it and state it in the plan. Deploy the cluster policy even when a budget / no-compute gate blocks clusters: policies create no compute. Set `disable_legacy_access` only when the workspace is UC-only (no Hive metastore workloads); set a non-`hive_metastore` default namespace with it.
+Proposed at intake (platform-provisioning Q8b); apply it unless the customer opts out. Deploy the cluster policy even when a no-compute gate blocks clusters (policies create no compute). `disable_legacy_access` and a non-`hive_metastore` default namespace only when the workspace is UC-only (`var.uc_only`).
 
 ```hcl
 resource "databricks_workspace_conf" "baseline" {
@@ -122,8 +122,13 @@ resource "databricks_workspace_conf" "baseline" {
 resource "databricks_restrict_workspace_admins_setting" "this" {
   restrict_workspace_admins { status = "RESTRICT_TOKENS_AND_JOB_RUN_AS" }  # needs account admin
 }
-resource "databricks_disable_legacy_access_setting" "this" {  # UC-only workspaces
+resource "databricks_disable_legacy_access_setting" "this" {
+  count = var.uc_only ? 1 : 0       # UC-only workspaces (no Hive metastore workloads)
   disable_legacy_access { value = true }
+}
+resource "databricks_default_namespace_setting" "this" {
+  count = var.uc_only ? 1 : 0
+  namespace { value = var.default_catalog }  # not hive_metastore
 }
 resource "databricks_cluster_policy" "uc_baseline" {
   name = "UC baseline"
@@ -132,10 +137,9 @@ resource "databricks_cluster_policy" "uc_baseline" {
     "autotermination_minutes" = { type = "range", minValue = 10, maxValue = 60, defaultValue = 30 }
   })
 }
-# system.access: on new metastores it is already enabled and Databricks-MANAGED, and declaring
-# databricks_system_schema "access" then fails ("Root object was present, but now absent").
-# Read it first: databricks system-schemas list <metastore_id>. Declare the resource only if
-# the state is AVAILABLE (not enabled yet).
+# system.access: read it first (databricks system-schemas list <metastore_id>). On new metastores it is
+# already MANAGED and declaring databricks_system_schema "access" fails ("Root object was present, but
+# now absent"). Declare it only if the state is AVAILABLE.
 
 # Azure only: ship workspace diagnostic logs (Premium tier)
 resource "azurerm_monitor_diagnostic_setting" "dbx" {
@@ -150,7 +154,7 @@ resource "azurerm_monitor_diagnostic_setting" "dbx" {
 }
 ```
 
-**Read back every key after apply.** On a fresh workspace the first apply can report success while a conf key does not persist. Verify, and re-apply if any value is wrong:
+**Read back every key after apply**: on a fresh workspace a conf key can fail to persist even though the apply succeeded. Re-apply if any value is wrong:
 ```bash
 databricks workspace-conf get-status maxTokenLifetimeDays,enableVerboseAuditLogs,enableResultsDownloading
 databricks settings restrict-workspace-admins get
@@ -178,7 +182,7 @@ Error: workspace name "<name>" is currently BANNED — try again later or pick a
 - **GCP and AWS:** consistent ~1hr delay
 - **Azure:** the workspace resource name is managed by Azure, but the Databricks-side display name follows the same rule
 
-Two mitigation patterns for stress-test / dev-loop scenarios where destroy/recreate is common:
+Two mitigation patterns where destroy/recreate is common:
 1. Append a short random suffix to the workspace name: `${var.prefix}-ws-${random_id.suffix.hex}`
 2. Use a date-suffixed name: `${var.prefix}-ws-$(date +%Y%m%d-%H%M)`
 
