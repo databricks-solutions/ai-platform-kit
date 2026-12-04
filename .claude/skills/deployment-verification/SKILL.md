@@ -13,6 +13,8 @@ description: "MANDATORY post-deployment verification. After any workspace + Unit
 >
 > Each must read AND write a UC table end-to-end (CREATE → INSERT → SELECT → DROP).
 >
+> The only exception is a recorded `SKIPPED-WITH-REASON` (see "When to skip"). Cleanup is REQUIRED (see "Cleanup").
+>
 > One success on serverless does NOT count as verified. Classic must work too — that's where most real-world skill bugs live (cluster policies, init scripts, custom AMIs, SCC/PrivateLink port story, JVM warmup interactions with private storage, `data_security_mode` enforcement). If you only test serverless you're testing the easy path.
 
 ## Approval gate for the verification resources
@@ -20,10 +22,10 @@ description: "MANDATORY post-deployment verification. After any workspace + Unit
 Verification is **mandatory** (never skip it), but the verification itself creates real remote resources — a classic cluster, a PRO SQL warehouse, a notebook, and a job. Those are mutations, so before creating them present ONE plan and get explicit approval:
 
 1. **Target** -- the workspace and the `--profile` (or host) you will verify against.
-2. **Change set** -- the exact verify-* resources you will create (cluster, warehouse, notebook, job) and the UC table you will CREATE/INSERT/SELECT/DROP. Batched: one approval for the whole verification run, not one prompt per resource.
+2. **Change set** -- the exact verify-* resources you will create (cluster, warehouse, notebook, job) and the UC table you will CREATE/INSERT/SELECT/DROP. Include the cleanup list (the same objects to destroy or delete) so cleanup is approved with the run. Batched: one approval for the whole verification run, not one prompt per resource.
 3. **Wait for explicit approval**, then create **only** those resources.
 4. **Retry / recovery** uses the same gate — never create extra resources without re-approval.
-5. **Cleanup** (below) destroys only the verify-* resources this run created, and reports what it removed.
+5. **Cleanup** (below) is required. It destroys only the verify-* resources this run created, and reports what it removed.
 
 "Mandatory" means you must not declare a deployment done without running verification — it does not mean skipping this approval. It is the default for interactive use; auto-approve / headless mode is the customer's choice and responsibility (see SECURITY.md).
 
@@ -82,6 +84,8 @@ resource "databricks_cluster" "verify_classic" {
   # doesn't have NVMe instance store (most non-d-series). Without this, cluster
   # creation fails with "Cluster requires at least one EBS volume".
   aws_attributes {
+    availability     = "ON_DEMAND"   # spot reclaim would fail the run
+    first_on_demand  = 1
     ebs_volume_count = 1
     ebs_volume_size  = 100
     ebs_volume_type  = "GENERAL_PURPOSE_SSD"
@@ -99,17 +103,9 @@ resource "databricks_cluster" "verify_classic" {
 
 **Expected timing:** 5–10 min cold-start on a fresh workspace at the recommended size, 10–15 min on the smaller-than-recommended sizes that often time out anyway. The skill warning about classic cold-start is REAL but it's not an excuse to skip the test — it's a reason to start the cluster early in your deploy and verify near the end.
 
-**SQL test (run via `databricks api post /api/2.0/sql/statements` against the cluster, OR notebook task on the cluster):**
+**SQL test:** the `classic` task of the `verify` job (Path 3) runs the verify notebook on this cluster: CREATE → INSERT → SELECT → DROP on `<catalog>.<schema>.verify_classic`. The Statement Execution API only targets SQL warehouses, so it cannot prove the classic path.
 
-```sql
--- Replace catalog/schema with the catalog you just deployed
-CREATE TABLE <catalog>.<schema>.verify_classic (id INT, msg STRING);
-INSERT INTO <catalog>.<schema>.verify_classic VALUES (1, 'classic verified');
-SELECT * FROM <catalog>.<schema>.verify_classic;
-DROP TABLE <catalog>.<schema>.verify_classic;
-```
-
-**Pass criteria:** all four statements succeed. SELECT must return exactly the row inserted. If any fails: do NOT mark verified. Diagnose, fix, retry.
+**Pass criteria:** the `classic` task succeeds and its output contains `classic verified`. If any fails: do NOT mark verified. Diagnose, fix, retry.
 
 **Hard-failure modes to watch for:**
 
@@ -119,7 +115,7 @@ DROP TABLE <catalog>.<schema>.verify_classic;
 | Cluster started but SQL fails with "credential not found" | UC IAM policy missing `s3:ListBucketMultipartUploads` family (AWS) or DES managed identity not granted Get/UnwrapKey on Key Vault (Azure CMK) |
 | `data_security_mode=SINGLE_USER` rejected | Cluster policy is too restrictive; relax `data_security_mode` constraint |
 | Cluster started but timed out fetching control-plane | SCC over PrivateLink misconfigured (AWS) or NSG/firewall rules wrong (Azure) — see private-networking skill |
-| AWS only: workers can't reach S3 | Missing `s3:GetBucketTagging` or `s3:GetBucketAcl` on the UC IAM policy (often missing from older skill examples) |
+| AWS only: workers can't reach S3 | Missing `s3:GetBucketTagging` or `s3:GetBucketAcl` on the UC IAM policy |
 | Azure only: spark fails reading UC managed table | DES (Disk Encryption Set) managed identity missing Key Vault access policy |
 
 ### Path 2 — Serverless SQL warehouse (PRO)
@@ -145,26 +141,31 @@ resource "databricks_sql_endpoint" "verify_serverless" {
 
 The `databricks_sql_endpoint` resource defaults `min_num_clusters` and `max_num_clusters` to 0 if not set, but the underlying `warehouses.create()` SDK call rejects 0. Always set both explicitly to 1 (or higher if you actually want autoscaling). Symptom of omitting: `INVALID_PARAMETER_VALUE: 0 is not a valid value for max_num_clusters`.
 
-**Pass criteria:** same four-statement CRUD as Path 1 succeeds. **CRITICAL:** the Statement Execution API (`/api/2.0/sql/statements`) does NOT accept multi-statement bodies — it returns `PARSE_SYNTAX_ERROR: Syntax error at or near 'CREATE': extra input 'CREATE'`. You MUST split into 4 separate calls:
+**CRITICAL:** the Statement Execution API (`/api/2.0/sql/statements`) does NOT accept multi-statement bodies — it returns `PARSE_SYNTAX_ERROR: Syntax error at or near 'CREATE': extra input 'CREATE'`. You MUST split into 4 separate calls:
 
 ```bash
 WS_PROFILE=<workspace-profile>
-WAREHOUSE_ID=<id>
-TABLE="<catalog>.<schema>.verify_serverless"
+CATALOG=<catalog>; SCHEMA=<schema>          # same values as the verify layer vars
+WAREHOUSE_ID=$(terraform -chdir=verify output -raw warehouse_id)
+TABLE="${CATALOG}.${SCHEMA}.verify_serverless"
+databricks warehouses start "$WAREHOUSE_ID" --profile "$WS_PROFILE"   # waits until RUNNING
 
-for STMT in \
-  "CREATE TABLE $TABLE (id INT, msg STRING)" \
-  "INSERT INTO $TABLE VALUES (2, 'serverless verified')" \
-  "SELECT * FROM $TABLE" \
-  "DROP TABLE $TABLE" ; do
-  databricks api post /api/2.0/sql/statements \
-    --profile "$WS_PROFILE" \
-    --json "{\"warehouse_id\": \"$WAREHOUSE_ID\", \"statement\": $(jq -Rs . <<< "$STMT"), \"wait_timeout\": \"30s\"}" \
-    || { echo "FAIL on: $STMT"; exit 1; }
-done
+run_sql() {   # one statement; fails unless status.state is SUCCEEDED
+  R=$(databricks api post /api/2.0/sql/statements --profile "$WS_PROFILE" \
+    --json "{\"warehouse_id\": \"$WAREHOUSE_ID\", \"statement\": $(jq -Rs . <<< "$1"), \"wait_timeout\": \"50s\", \"on_wait_timeout\": \"CANCEL\"}") || return 1
+  [ "$(jq -r '.status.state' <<< "$R")" = "SUCCEEDED" ] || { echo "FAIL on: $1 $(jq -c '.status' <<< "$R")" >&2; return 1; }
+  echo "$R"
+}
+
+run_sql "CREATE TABLE $TABLE (id INT, msg STRING)" > /dev/null || exit 1
+run_sql "INSERT INTO $TABLE VALUES (2, 'serverless verified')" > /dev/null || exit 1
+SEL=$(run_sql "SELECT id, msg FROM $TABLE") || exit 1
+run_sql "DROP TABLE $TABLE" > /dev/null || exit 1
+ROWS=$(jq -c '.result.data_array' <<< "$SEL")
+[ "$ROWS" = '[["2","serverless verified"]]' ] || { echo "FAIL: SELECT returned $ROWS"; exit 1; }
 ```
 
-The third call (SELECT) must return one row containing `[2, "serverless verified"]`.
+**Pass criteria:** every statement reaches `SUCCEEDED` and the SELECT returns exactly the inserted row.
 
 **Hard-failure modes:**
 
@@ -184,63 +185,88 @@ Tests the **third** compute plane: serverless job compute. This is structurally 
 **Minimum job spec — MUST be a Python notebook with `dbutils.notebook.exit(...)`.** SQL notebooks don't surface SELECT results through the run-output API, so the verifier can't programmatically confirm the row was returned.
 
 ```hcl
-resource "databricks_notebook" "verify_notebook" {
-  path     = "/Shared/verify_notebook"
+# verify/main.tf (with the Path 1 cluster and the Path 2 warehouse)
+variable "catalog" { type = string }
+variable "schema"  { type = string }
+
+resource "databricks_notebook" "verify" {
+  path     = "/Shared/verify/verify_notebook"   # parent folder is created by the provider
   language = "PYTHON"
-  content_base64 = base64encode(<<-EOT
-    # Databricks notebook source
-    catalog, schema = "<catalog>", "<schema>"
-    table = f"{catalog}.{schema}.verify_notebook"
-    spark.sql(f"CREATE TABLE {table} (id INT, msg STRING)")
-    spark.sql(f"INSERT INTO {table} VALUES (3, 'notebook verified')")
-    rows = [r.asDict() for r in spark.sql(f"SELECT * FROM {table}").collect()]
-    spark.sql(f"DROP TABLE {table}")
-    dbutils.notebook.exit(str(rows))   # surfaces in run-output as notebook_output.result
-  EOT
-  )
+  content_base64 = base64encode(templatefile("${path.module}/verify_notebook.py.tftpl", {
+    catalog = var.catalog
+    schema  = var.schema
+  }))
 }
 
-resource "databricks_job" "verify_notebook" {
+resource "databricks_job" "verify" {
   name = "verify-notebook"
-  task {
-    task_key = "verify"
-    notebook_task { notebook_path = databricks_notebook.verify_notebook.path }
-    # No cluster spec — uses serverless job compute by default
+
+  task {                                   # Path 1: classic cluster
+    task_key            = "classic"
+    existing_cluster_id = databricks_cluster.verify_classic.id
+    notebook_task {
+      notebook_path   = databricks_notebook.verify.path
+      base_parameters = { path = "classic" }
+    }
+  }
+
+  task {                                   # Path 3: no cluster spec = serverless job compute
+    task_key = "notebook"
+    notebook_task {
+      notebook_path   = databricks_notebook.verify.path
+      base_parameters = { path = "notebook" }
+    }
   }
 }
+
+output "job_id"       { value = databricks_job.verify.id }
+output "warehouse_id" { value = databricks_sql_endpoint.verify_serverless.id }
 ```
+
+```python
+# verify/verify_notebook.py.tftpl
+# Databricks notebook source
+path  = dbutils.widgets.get("path")               # "classic" or "notebook"
+table = "${catalog}.${schema}.verify_" + path
+spark.sql(f"CREATE TABLE {table} (id INT, msg STRING)")
+spark.sql(f"INSERT INTO {table} VALUES (1, '{path} verified')")
+rows = [r.asDict() for r in spark.sql(f"SELECT * FROM {table}").collect()]
+spark.sql(f"DROP TABLE {table}")
+dbutils.notebook.exit(str(rows))   # surfaces in run-output as notebook_output.result
+```
+
+Leave out the task (and, for Path 2, the warehouse and its output) of a path that is `SKIPPED-WITH-REASON`.
+
+**Serverless basis.** The Terraform provider docs for `databricks_job` say a task that sets none of `job_cluster_key`, `existing_cluster_id`, or `new_cluster` runs on serverless job compute; `environment_key` is required only for Python script, Python wheel and dbt tasks. If a run rejects this shape, add `environment_key` to the task plus a job-level `environment { environment_key = "..." spec { environment_version = "..." } }` block, and record the change in the handover.
 
 Then trigger and wait. **CRITICAL:** when you submit a job via `runs/submit` or trigger one via `run-now`, the API returns the OUTER run id, but `runs/get-output` errors with `"Retrieving the output of runs with multiple tasks is not supported"` if you query the outer id directly — even when there's only one task. You must extract the task-level run id first:
 
 ```bash
 WS_PROFILE=<workspace-profile>
-JOB_ID=<job-id>
+JOB_ID=$(terraform -chdir=verify output -raw job_id)
 
-# 1. Trigger
-RUN_ID=$(databricks jobs run-now --job-id "$JOB_ID" --profile "$WS_PROFILE" | jq -r '.run_id')
+# 1. Trigger without the CLI's built-in wait
+RUN_ID=$(databricks jobs run-now "$JOB_ID" --no-wait --profile "$WS_PROFILE" --output json | jq -r '.run_id')
 
-# 2. Wait for SUCCESS (poll runs/get every 10s until life_cycle_state == TERMINATED)
+# 2. Bounded poll: 45 min covers a classic cold start
+DEADLINE=$(( $(date +%s) + 2700 ))
 while :; do
-  STATUS=$(databricks api get /api/2.1/jobs/runs/get --profile "$WS_PROFILE" --json "{\"run_id\": $RUN_ID}")
-  LCS=$(echo "$STATUS" | jq -r '.state.life_cycle_state')
-  RES=$(echo "$STATUS" | jq -r '.state.result_state')
-  [ "$LCS" = "TERMINATED" ] && break
-  sleep 10
+  RUN=$(databricks jobs get-run "$RUN_ID" --profile "$WS_PROFILE" --output json)
+  case "$(jq -r '.state.life_cycle_state' <<< "$RUN")" in TERMINATED|SKIPPED|INTERNAL_ERROR) break ;; esac
+  [ "$(date +%s)" -lt "$DEADLINE" ] || { databricks jobs cancel-run "$RUN_ID" --profile "$WS_PROFILE"; echo "FAIL: timed out"; exit 1; }
+  sleep 15
 done
-[ "$RES" = "SUCCESS" ] || { echo "FAIL: $RES"; exit 1; }
 
-# 3. Extract task-level run id (NOT the outer RUN_ID)
-TASK_RUN_ID=$(echo "$STATUS" | jq -r '.tasks[0].run_id')
-
-# 4. Get notebook output via the TASK run id
-OUT=$(databricks api get /api/2.1/jobs/runs/get-output --profile "$WS_PROFILE" \
-        --json "{\"run_id\": $TASK_RUN_ID}" | jq -r '.notebook_output.result')
-
-# OUT should equal the str(rows) from dbutils.notebook.exit, e.g. "[{'id': 3, 'msg': 'notebook verified'}]"
-echo "$OUT" | grep -q "notebook verified" || { echo "FAIL: output didn't match"; exit 1; }
+# 3. Per task: result state, then output via the TASK run id (NOT the outer RUN_ID)
+for KEY in classic notebook; do
+  TASK=$(jq -c --arg k "$KEY" '.tasks[] | select(.task_key == $k)' <<< "$RUN")
+  [ "$(jq -r '.state.result_state' <<< "$TASK")" = "SUCCESS" ] || { echo "FAIL $KEY: $(jq -c '.state' <<< "$TASK")"; continue; }
+  OUT=$(databricks jobs get-run-output "$(jq -r '.run_id' <<< "$TASK")" --profile "$WS_PROFILE" --output json | jq -r '.notebook_output.result')
+  grep -q "$KEY verified" <<< "$OUT" && echo "PASS $KEY" || echo "FAIL $KEY: $OUT"
+done
 ```
 
-**Pass criteria:** outer run state = TERMINATED/SUCCESS AND `notebook_output.result` from the task-level run id contains `notebook verified`.
+**Pass criteria:** for each task, result state `SUCCESS` AND `notebook_output.result` from its task-level run id contains `<task_key> verified` (`classic verified` for Path 1, `notebook verified` for Path 3).
 
 **Hard-failure modes:**
 
@@ -250,27 +276,35 @@ echo "$OUT" | grep -q "notebook verified" || { echo "FAIL: output didn't match";
 | Job FAILED with permission error on UC | The job runs as the workspace creator (you) — but the catalog/schema may have been granted only to a group. Either run as SP that's in the group OR grant the runner directly. |
 | Notebook fails on `CREATE TABLE` | Same UC IAM/identity issue as Path 1 — surface here means it's a write-path issue not a compute-path issue |
 
+## Verification objects are Terraform-only: the `verify` layer
+
+**Never create notebooks, folders, jobs, clusters or warehouses with the CLI or API** (`databricks workspace mkdirs` / `import`, `jobs create`, `clusters create`, or `databricks api post` / `put` to a create endpoint). Every verify object lives in a separate `verify/` Terraform layer (own state, same workspace provider): the cluster (Path 1), the warehouse (Path 2), and the notebook + job (Path 3). Apply it inside the approved change set (`terraform apply -var catalog=... -var schema=...`), run Path 2 and the verify job, then destroy it under "Cleanup". Triggering runs and reading their output is fine: runs are not persistent resources.
+
 ## The Verification Workflow (mandatory)
 
 Run these phases at the END of every workspace + UC deployment, in this order:
 
 ```
-1. Verify all three paths PASS         → workspace is verified
+1. Verify all three paths PASS (or SKIPPED-WITH-REASON) → workspace is verified
 2. If any path FAILS                   → diagnose, fix, RE-RUN ALL THREE
 3. Save verification artifacts         → see "What to save" below
 4. Update transcript with PASS/FAIL    → per path
+5. Cleanup + final check               → see "Cleanup". Verification is NOT complete until this passes.
 ```
+
+Run verification while the deployer's IP is still allowed: do not remove a temporary IP access list entry until this workflow is finished (see `workspace-config/SKILL.md`, IP access lists).
 
 **What to save (in the deployment dir):**
 
-- `verification.tf` — the three resources defined above (cluster, warehouse, notebook+job)
+- `verify/` — the Terraform layer defined above (cluster, warehouse, notebook, job)
 - `verification.log` — output of each SQL statement, exit codes, durations
 - `verification.json` — structured pass/fail per path:
   ```json
   {
     "classic":    {"status": "PASS|FAIL", "duration_s": 720, "cluster_id": "0503-...", "error": null},
     "serverless": {"status": "PASS|FAIL", "duration_s": 8,   "warehouse_id": "...",    "error": null},
-    "notebook":   {"status": "PASS|FAIL", "duration_s": 45,  "job_id": "...", "run_id": "...", "error": null}
+    "notebook":   {"status": "PASS|FAIL", "duration_s": 45,  "job_id": "...", "run_id": "...", "error": null},
+    "cleanup":    {"status": "CLEAN|KEPT", "removed": ["cluster 0503-...", "..."], "kept": [], "final_check": "PASS|FAIL"}
   }
   ```
 
@@ -280,13 +314,17 @@ You may skip a path ONLY if:
 
 - **Skip classic** — only when one of:
   - Customer **explicitly** requires no classic compute (regulated workloads, serverless-only mandate)
-  - The workspace was created with `compute_mode = "SERVERLESS"` (GCP only) — these workspaces have no worker environments and classic clusters cannot run, period. `databricks clusters create` returns `Current organization X does not have any associated worker environments`. This is structural, not a skip-for-convenience.
+  - The workspace was created with `compute_mode = "SERVERLESS"` (GCP only) — these workspaces have no worker environments and classic clusters cannot run, period. Cluster creation fails with `Current organization X does not have any associated worker environments`. This is structural, not a skip-for-convenience.
   - **GCP-specific:** PSC-backend-only workspace + UC — classic compute nodes cannot reach the UC API through PSC-backend-only routing (`403 Unauthorized network access to workspace`). If the customer truly needs classic + UC + PSC, they need PSC frontend too. Log this as `SKIPPED-WITH-REASON` and recommend adding frontend PSC or switching to serverless workflows.
   Log the reason in `verification.json` with `"status": "SKIPPED-WITH-REASON"`. Do NOT skip classic just because cold-start is slow.
-- **Skip serverless** — only when the customer explicitly forbids serverless (regulated FSI / banking with no serverless approval) AND the workspace genuinely does not have serverless enabled. Log the reason.
-- **Skip notebook job** — only when serverless job compute is not available in the region. (Rare today.) Log the reason.
+- **Skip serverless (Path 2 and Path 3 together)** — only when one of:
+  - The workspace genuinely does not have serverless enabled AND the customer explicitly forbids serverless (regulated FSI / banking with no serverless approval).
+  - The customer explicitly forbids creating serverless compute, even temporarily, after you have explained once that this leaves both serverless planes untested. Record their words verbatim (`"reason": "Customer said: '<their words>'"`) under `"status": "SKIPPED-WITH-REASON"` for each skipped path. Classic still runs in full.
+- **Skip notebook job** — only when serverless job compute is not available in the region (rare today). Log the reason.
 
 **Default: run all three.** "Took too long" / "use case is serverless-first" / "POC scope" are NOT valid reasons. The point of verification is to find configuration gaps, not to validate the customer's preferred path.
+
+A run with recorded skips is reported as **"verified with skips: <list>"**, never as plain "verified". The customer must see the skipped planes in the handover.
 
 ## Optional 4th path: external-table read
 
@@ -321,7 +359,7 @@ If a `terraform apply` is interrupted mid-create — Ctrl-C, OAuth token expired
 Error: cannot create cluster: Cluster <name> already exists
 ```
 
-(or the storage equivalent for warehouse/job: `name already in use`). **Never delete the workspace-side resource and let TF recreate** — you'll lose any manual fixes and may not have permission to delete it as the deployer SP. Two clean recovery paths:
+(or the storage equivalent for warehouse/job: `name already in use`). Prefer importing over deleting. Two recovery paths:
 
 1. **Import the existing resource into state** (preferred):
    ```bash
@@ -335,31 +373,43 @@ Error: cannot create cluster: Cluster <name> already exists
 
    # Job
    JID=$(databricks jobs list --output json | jq -r '.[] | select(.settings.name=="verify-notebook") | .job_id')
-   terraform import databricks_job.verify_notebook "$JID"
+   terraform import databricks_job.verify "$JID"
    ```
    Then re-run `terraform plan` — it should report no changes if the workspace-side resource matches your HCL. If it shows drift, decide per-attribute whether to update state or update the workspace.
 
-2. **Delete via API + re-apply** (when you can't import — e.g. workspace lacks the resource type's import support):
-   ```bash
-   databricks clusters delete --cluster-id "$CID"
-   ```
-   Then `terraform apply` recreates from your HCL. Only safe when you're sure no other consumer depends on the resource (typically true for verify resources, since they're tagged `purpose=deployment-verification`).
+2. **Delete the leftover + re-apply** (when import is not possible): the object never reached state, so `terraform destroy` cannot remove it. Delete it by ID as in "Cleanup" method 2, then `terraform apply`.
 
 **Diagnostic tip:** before either path, run `terraform state list | grep verify` to confirm the resource is genuinely missing from state vs just hidden in a module. Modules show as `module.foo.databricks_cluster.verify_classic`, not `databricks_cluster.verify_classic`.
 
 ## Cleanup
 
-After PASS, clean up **only the verify-* resources this run created** (never anything else), and report to the customer exactly what you removed:
+Cleanup is **REQUIRED**. Verification is not finished until every verify object this run created has been removed, or the customer has explicitly kept it. Do it in the same session as the run.
+
+Clean up **only the verify-* resources this run created** (never anything else):
+
+1. **`cd verify && terraform destroy`** — the cleanup method. Every verify object is in that state.
+2. **Explicit deletes, only for leftovers that never reached state** (for example an interrupted apply). Delete by ID and record each ID:
 
 ```bash
-# Drop verify objects (idempotent — they were already DROPped per-path, but kill the resources)
-terraform destroy -target=databricks_cluster.verify_classic
-terraform destroy -target=databricks_sql_endpoint.verify_serverless
-terraform destroy -target=databricks_job.verify_notebook
-terraform destroy -target=databricks_notebook.verify_notebook
+databricks clusters permanent-delete "$CID" --profile "$WS_PROFILE"
+databricks warehouses delete "$WID" --profile "$WS_PROFILE"
+databricks jobs delete "$JID" --profile "$WS_PROFILE"
+databricks workspace delete /Shared/verify --recursive --profile "$WS_PROFILE"
 ```
 
-Or leave them in place if the customer wants the warehouses/clusters for ongoing work — but tag them clearly with `purpose=deployment-verification` so they can be found. Never delete pre-existing resources you did not create in this run to "make room" or reset state; if something is in the way, report it and ask.
+**Final check (required).** Every list must be empty:
+
+```bash
+databricks clusters list --profile "$WS_PROFILE" --output json | jq -r '.[] | select(.cluster_name | startswith("verify-")) | .cluster_id'
+databricks warehouses list --profile "$WS_PROFILE" --output json | jq -r '.[] | select(.name | startswith("verify-")) | .id'
+databricks jobs list --profile "$WS_PROFILE" --output json | jq -r '.[] | select(.settings.name | startswith("verify-")) | .job_id'
+databricks workspace list /Shared --profile "$WS_PROFILE" | grep -w verify   # notebook folder; a destroy can leave it behind
+# Tables: run_sql "SHOW TABLES IN ${CATALOG}.${SCHEMA} LIKE 'verify_*'" (Path 2) must return no rows
+```
+
+Report the result and the removed IDs to the customer and record them in `verification.json` under `cleanup`. A verify object stays only if the customer explicitly asks to keep it; record it under `cleanup.kept` and tell the customer it still exists.
+
+Never delete pre-existing resources you did not create in this run to "make room" or reset state. If something is in the way, or a delete fails, report it and ask.
 
 ## How this skill is referenced from other skills
 
