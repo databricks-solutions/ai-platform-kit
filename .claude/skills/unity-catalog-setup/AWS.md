@@ -165,19 +165,7 @@ Without `USE_CATALOG` + `USE_SCHEMA` + `SELECT` on `account users`, catalogs do 
 
 **SP needs explicit metastore permissions on foreign metastores.** If you assign a metastore someone else owns, the SP needs `CREATE_CATALOG`, `CREATE_EXTERNAL_LOCATION`, `CREATE_STORAGE_CREDENTIAL` grants on the metastore before it can create catalogs.
 
-**Storage credential creation requires the SP to own the metastore (or have CREATE_STORAGE_CREDENTIAL).** When the deploying SP is *not* the metastore owner and not an Account Admin, `databricks_storage_credential` creation fails with auth errors. Cleanest fix: transfer metastore ownership to the SP immediately after metastore creation:
-
-```python
-from databricks.sdk import AccountClient
-from databricks.sdk.service.catalog import UpdateAccountsMetastore
-ac = AccountClient(profile="<account-profile>")
-ac.metastores.update(
-    metastore_id="<id>",
-    metastore_info=UpdateAccountsMetastore(owner="<sp-application-id>"),
-)
-```
-
-If you're following the canonical Account-Admin-SP pattern from `platform-provisioning/AWS.md`, no extra step is needed — Account Admin SPs implicitly own metastores they create.
+**Storage credential creation requires the SP to have rights on the metastore.** When the deploying SP is not a metastore owner and not an Account Admin, `databricks_storage_credential` creation fails with auth errors. Don't make the SP the metastore owner: the owner must be an admin group (see `unity-catalog-setup/SKILL.md`). Put the SP in that admin group, or grant it `CREATE_STORAGE_CREDENTIAL` / `CREATE_EXTERNAL_LOCATION` on the metastore with `databricks_grants`. Both are Terraform changes; no SDK or CLI ownership transfer. Account Admin SPs from the canonical pattern in `platform-provisioning/AWS.md` need neither.
 
 **IAM trust policy propagation race vs `databricks_external_location`.** After updating an IAM trust policy via `null_resource` + AWS CLI (e.g. to add the storage credential's auto-generated UUID as the `sts:ExternalId`), `databricks_storage_credential.validate()` may return PASS while a subsequent `databricks_external_location` create still 403s with `"AWS IAM role does not have READ permissions"`. The cause is eventual consistency on the IAM trust update (typically 30–60s). **Fix:** insert a `time_sleep { create_duration = "60s" }` between the trust update and the `external_location` resource, OR retry the apply once on 403.
 

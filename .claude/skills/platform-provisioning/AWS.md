@@ -255,6 +255,30 @@ When you create an account-level group via Terraform and immediately try to gran
 
 If you find yourself outside the SRA happy-path and need to grant workspace ADMIN to an SP imperatively (e.g. recovering a workspace whose Terraform state is lost), the `ac.workspace_assignment.update(workspace_id, principal_id, [WorkspacePermission.ADMIN])` Python SDK call is the documented escape hatch. It uses the same permission-assignment API as the Terraform resource, so it needs the metastore assignment to exist first; before that it returns `"Permission assignment APIs are not available"`. Other paths: (i) make the SP an Account Admin (then it implicitly has workspace admin everywhere), or (ii) browser-based `databricks auth login --host <ws-url>` for U2M.
 
+### IAM cross-account policy: use the scoped (restricted) policy, not `Resource "*"`
+
+The generic customer-managed-VPC policy grants `ec2:RunInstances` (and the other create/modify EC2 actions) on `Resource "*"`. Security review flags it. **Default:** generate the restricted policy, which scopes EC2 actions to the workspace VPC, its security group, the region and the account:
+
+```hcl
+data "databricks_aws_crossaccount_policy" "this" {
+  policy_type       = "restricted"            # customer-managed VPC with policy restrictions
+  aws_account_id    = var.aws_account_id
+  region            = var.region
+  vpc_id            = aws_vpc.this.id
+  security_group_id = aws_security_group.this.id
+}
+resource "aws_iam_role_policy" "cross_account" {
+  name   = "${var.prefix}-crossaccount-policy"
+  role   = aws_iam_role.cross_account.id
+  policy = data.databricks_aws_crossaccount_policy.this.json
+}
+```
+
+- With `security_group_id` set, the role/credential cannot be reused for another workspace; create one role + credential per workspace.
+- Hand-written alternative: copy SRA `aws/tf/credential.tf` verbatim (`Vendor=Databricks` tag conditions, region/account ARNs, AMI owner restriction, `AllowRunInstancesWithScopedResources` with `ec2:vpc` condition, SG rule changes limited to the workspace SG).
+- `policy_type = "customer"` (unscoped) only if the customer explicitly opts out; note it in the plan.
+- Sources: https://docs.databricks.com/aws/en/admin/account-settings-e2/credentials ("customer-managed VPC with custom policy restrictions"), https://registry.terraform.io/providers/databricks/databricks/latest/docs/data-sources/aws_crossaccount_policy, https://github.com/databricks/terraform-databricks-sra/blob/main/aws/tf/credential.tf
+
 ### IAM cross-account policy is missing `ec2:DescribeVpcAttribute`
 
 The cross-account IAM policy template circulating in older docs omits `ec2:DescribeVpcAttribute`. The Databricks network validator calls this action; without it, workspace creation fails with the misleading message `"DNS Support is not enabled for this VPC"` — even though DNS Support actually IS enabled on the VPC. **Fix:** include `ec2:DescribeVpcAttribute` alongside the rest of the `ec2:Describe*` actions in the role's policy. The SRA `aws/tf/credential.tf` includes it; older `aws-workspace-basic` template excerpts may not.
@@ -263,19 +287,9 @@ The cross-account IAM policy template circulating in older docs omits `ec2:Descr
 
 After updating an IAM trust policy via `null_resource` + AWS CLI (e.g. to add the storage credential's auto-generated UUID as the `sts:ExternalId`), `databricks_storage_credential.validate()` may return PASS while a subsequent `databricks_external_location` create still 403s with `"AWS IAM role does not have READ permissions"`. The skill text used to call this transient — the actual cause is that IAM trust update is eventually-consistent (typically 30–60s) and `validate()` succeeds before the external_location's deeper read check does. **Fix:** insert a `time_sleep { create_duration = "60s" }` between the trust update and the `external_location` resource, OR retry the apply once on 403.
 
-### Storage credential creation requires SP to own the metastore (or have CREATE_STORAGE_CREDENTIAL grant)
+### Storage credential creation requires the SP to have rights on the metastore
 
-When the deploy SP is *not* the metastore owner and *not* an account admin with implicit ownership, `databricks_storage_credential` creation fails with auth errors. The cleanest fix is to make the SP the metastore owner immediately after metastore creation:
-
-```python
-from databricks.sdk import AccountClient
-from databricks.sdk.service.catalog import UpdateAccountsMetastore
-ac = AccountClient(profile="<account-profile>")
-ac.metastores.update(metastore_id="<id>",
-    metastore_info=UpdateAccountsMetastore(owner="<sp-application-id>"))
-```
-
-Or, if you have an account admin SP from the canonical pattern above, no extra step is needed — account admins implicitly own metastores they create.
+When the deploy SP is *not* a metastore owner and *not* an account admin, `databricks_storage_credential` creation fails with auth errors. Don't make the SP the owner (the metastore owner must be an admin group, see `unity-catalog-setup/SKILL.md`). Instead put the SP in that admin group, or grant it `CREATE_STORAGE_CREDENTIAL` / `CREATE_EXTERNAL_LOCATION` on the metastore with `databricks_grants`. Both are Terraform changes. An account-admin SP (the canonical pattern above) needs neither.
 
 ### IAM propagation delay (cross-account role creation)
 

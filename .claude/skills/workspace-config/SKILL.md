@@ -107,6 +107,56 @@ Common settings:
 
 Get a setting to see its current value. Set a setting to change it. Some settings require workspace restart to take effect.
 
+## Baseline hardening
+
+Propose this baseline at intake (platform-provisioning Round 2, "Q8b Workspace hardening baseline") and apply it unless the customer opts out. For POCs, apply it and state it in the plan. Deploy the cluster policy even when a budget / no-compute gate blocks clusters: policies create no compute. Set `disable_legacy_access` only when the workspace is UC-only (no Hive metastore workloads); set a non-`hive_metastore` default namespace with it.
+
+```hcl
+resource "databricks_workspace_conf" "baseline" {
+  custom_config = {
+    "maxTokenLifetimeDays"     = "90"    # default is 730
+    "enableVerboseAuditLogs"   = "true"
+    "enableResultsDownloading" = "false" # sensitive data; customer may opt out
+  }
+}
+resource "databricks_restrict_workspace_admins_setting" "this" {
+  restrict_workspace_admins { status = "RESTRICT_TOKENS_AND_JOB_RUN_AS" }  # needs account admin
+}
+resource "databricks_disable_legacy_access_setting" "this" {  # UC-only workspaces
+  disable_legacy_access { value = true }
+}
+resource "databricks_cluster_policy" "uc_baseline" {
+  name = "UC baseline"
+  definition = jsonencode({
+    "data_security_mode"      = { type = "allowlist", values = ["USER_ISOLATION", "SINGLE_USER"], defaultValue = "USER_ISOLATION" }
+    "autotermination_minutes" = { type = "range", minValue = 10, maxValue = 60, defaultValue = 30 }
+  })
+}
+# system.access: on new metastores it is already enabled and Databricks-MANAGED, and declaring
+# databricks_system_schema "access" then fails ("Root object was present, but now absent").
+# Read it first: databricks system-schemas list <metastore_id>. Declare the resource only if
+# the state is AVAILABLE (not enabled yet).
+
+# Azure only: ship workspace diagnostic logs (Premium tier)
+resource "azurerm_monitor_diagnostic_setting" "dbx" {
+  name                       = "${var.prefix}-dbx-diag"
+  target_resource_id         = azurerm_databricks_workspace.this.id
+  log_analytics_workspace_id = azurerm_log_analytics_workspace.this.id  # or storage_account_id
+  dynamic "enabled_log" {
+    for_each = ["accounts", "clusters", "dbfs", "jobs", "notebook", "secrets", "sqlPermissions",
+                "ssh", "workspace", "unityCatalog", "databrickssql", "iamRole", "globalInitScripts"]
+    content { category = enabled_log.value }
+  }
+}
+```
+
+**Read back every key after apply.** On a fresh workspace the first apply can report success while a conf key does not persist. Verify, and re-apply if any value is wrong:
+```bash
+databricks workspace-conf get-status maxTokenLifetimeDays,enableVerboseAuditLogs,enableResultsDownloading
+databricks settings restrict-workspace-admins get
+databricks settings disable-legacy-access get
+```
+
 ## Destroying infrastructure
 
 Tear down Terraform-managed infrastructure.

@@ -55,6 +55,14 @@ These are the recommended production design. Apply them unless the user explicit
 - **Single metastore per region** -- shared across all workspaces in that region. Never create multiple metastores in the same region.
   - **Orphan-metastore reality check:** sandbox / shared-tenant accounts often have *many* orphan metastores in a region — created by prior deploys, never cleaned up, no workspace bound. The "one metastore per region" rule is for the customer's *intended* state, not a fact about the current state. Before deploying, list the existing region metastores: `databricks account metastores list -o json | jq '.[] | select(.region=="<region>")'`. If you find orphans (no `default_data_access_config_id`, no workspace assignments, broken `storage_root`), DO NOT silently reuse them — they may have stale credentials or unreachable storage. Three valid recovery paths: (a) ask the customer to take ownership of the cleanest one and reuse it; (b) ask the customer to delete the orphans (`databricks account metastores delete <id> --force`) and create a fresh one; (c) name the new metastore distinctively (`<prefix>-metastore-<region>-<date>`) and document in the transcript that orphans were left in place. Never just attach to whichever metastore happens to come back first from a `list` call.
 - **Self-managed metastore with own storage** -- deploy your own S3 bucket / ADLS container / GCS bucket. Never rely on vending machine for production.
+- **Metastore owner = an admin group, never the deployer.** Set `owner` on `databricks_metastore` to an account-level admin group (e.g. `<prefix>-uc-admins`); if the deployer's identity owns it, governance hangs off one person or one SP. Put the deployer SP in that group so it keeps the rights it needs (storage credentials, grants). Do the same for catalogs and external locations the deployer would otherwise own: set `owner` on `databricks_catalog` / `databricks_external_location` to the admin group. Existing metastore owned by the deployer → set `owner` on its `databricks_metastore` resource (import it first if Terraform doesn't manage it) and re-apply; don't change ownership with the CLI.
+  ```hcl
+  resource "databricks_metastore" "this" {
+    name   = "<prefix>-metastore-<region>"
+    region = var.region
+    owner  = databricks_group.uc_admins.display_name  # admin group, not the deployer
+  }
+  ```
 - **Per-environment catalogs with dedicated storage accounts/buckets** (MUST for multi-env). Each catalog (dev/stg/prod) gets its own storage account (ADLS) / S3 bucket / GCS bucket. This is not optional for production — it isolates blast radius, enables independent RBAC, and prevents cross-environment data leakage. Never share a single storage account across catalogs.
 - **Workspace binding** -- prod catalog only visible in prod workspace. Set `isolation_mode = "ISOLATED"` on the catalog, then bind with `databricks_workspace_binding`:
   ```hcl
@@ -104,6 +112,7 @@ One metastore per region. Check if one already exists first.
 PUT /api/2.1/accounts/{account_id}/metastores
 {"name": "...", "storage_root": "s3://... or abfss://... or gs://...", "region": "..."}
 ```
+Then set `owner` to the admin group (see Opinionated Defaults); the creator is the owner until you do.
 
 **Step 2: Configure data access (cloud-specific)**
 Read the cloud-specific file (AZURE.md / AWS.md / GCP.md) for the exact setup: IAM roles, access connectors, or GCP service accounts.
@@ -150,8 +159,9 @@ After deploying Unity Catalog, verify every item:
 4. Per-env catalogs created with `MANAGED LOCATION` pointing to external locations
 5. Medallion schemas created (bronze/silver/gold) in each catalog
 6. UC permissions granted to account-level groups (not users, not workspace-local groups)
-7. **Human admins explicitly granted on UC objects.** When the deploying SP is the metastore/catalog/external-location owner, human admins (even workspace admins) cannot see those objects in the UI until you grant them. ALWAYS include a `databricks_grants` block giving the human-admin SCIM group `ALL_PRIVILEGES` on each catalog and `MANAGE` on each external location, OR transfer ownership of those objects to that group. Otherwise the customer's admins log in to a workspace where they can't see their own data. See `identity-governance/SKILL.md` error-handling section for the exact resource block.
-8. Verify with test query on BOTH classic compute (1+ workers) AND serverless SQL
+7. **Metastore and catalogs owned by the admin group**, not the deployer (`databricks account metastores get <id>` → `owner`).
+8. **Human admins explicitly granted on UC objects.** When the deploying SP is the metastore/catalog/external-location owner, human admins (even workspace admins) cannot see those objects in the UI until you grant them. ALWAYS include a `databricks_grants` block giving the human-admin SCIM group `ALL_PRIVILEGES` on each catalog and `MANAGE` on each external location, OR transfer ownership of those objects to that group. Otherwise the customer's admins log in to a workspace where they can't see their own data. See `identity-governance/SKILL.md` error-handling section for the exact resource block.
+9. Verify with test query on BOTH classic compute (1+ workers) AND serverless SQL
    - Classic: `spark.sql("SELECT * FROM dev.bronze.test_table")`
    - Serverless: run same query in SQL warehouse
    - If classic fails with "Databricks Default Storage cannot be accessed using Classic Compute" --> you are on vending machine storage, deploy self-managed metastore
