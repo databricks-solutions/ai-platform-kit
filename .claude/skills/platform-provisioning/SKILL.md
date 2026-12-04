@@ -262,7 +262,7 @@ Run the verification workflow below: create 3 test notebooks, launch them in par
 5. When combining features from multiple templates (e.g., the field-repo VNet-injection scenario + CMK from SRA), pull the specific resource blocks and merge them
 6. Bake in gotchas from the cloud-specific files (AZURE.md, AWS.md, GCP.md)
 
-**Why this is mandatory:** These repos contain production-tested patterns that handle edge cases (CMK DES access policies, NSG delegation, two-phase deploys, conditional firewall routing) that are easy to miss when writing from scratch. In stress testing, agents that skipped template fetching had a 3x higher failure rate than those that started from templates.
+**Why this is mandatory:** These repos contain production-tested patterns that handle edge cases (CMK DES access policies, NSG delegation, two-phase deploys, conditional firewall routing) that are easy to miss when writing from scratch. Deployments written without fetching the templates fail far more often than those that start from them.
 
 Do NOT write Terraform from memory. Always start from reference code.
 

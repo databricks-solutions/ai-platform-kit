@@ -18,20 +18,14 @@ Apply LIGHT pushback on identity decisions, with hard rules on UC identity requi
 
 ## Approval gate for remote mutations
 
-Before you create, modify, or delete any remote identity resource (account/workspace group, user, service principal, role assignment, grant, permission -- any `terraform apply` or `databricks ... create|delete|update`), present ONE plan and get explicit approval:
-
-1. **Target** -- the account/workspace, the `--profile` (or host), and the cloud.
-2. **Change set** -- every principal / assignment / grant to be created / modified / deleted, batched for the whole task. One approval for the set (like reviewing a `terraform plan`), not one prompt per resource.
-3. **Wait for explicit approval**, then execute **only** the approved scope; if it changes, re-present and re-approve.
-4. **Retry / recovery** uses the same gate. **Cleanup** is limited to principals/grants this workflow created in this session and is reported to the user -- never delete or revoke pre-existing identities or grants without asking.
-
-This governs *what gets changed*, not design choices (naming, hierarchy). It is the default for interactive use; auto-approve / headless mode is the customer's choice and responsibility (see SECURITY.md).
+Every remote identity mutation (account/workspace group, user, service principal, role assignment, grant, permission) goes through the approval gate in [`platform-provisioning/SKILL.md`](../platform-provisioning/SKILL.md#approval-gate-for-remote-mutations): one batched plan (target + full change set), explicit approval, then only the approved scope.
+Cleanup is limited to principals and grants this workflow created; never delete or revoke pre-existing identities or grants without asking. The gate governs *what gets changed*, not naming or hierarchy.
 
 ## Hard rules (always enforce)
 
 These are not suggestions. Violating them causes silent failures or security gaps.
 
-1. **ONLY account-level SCIM groups.** Workspace-local groups are invisible to Unity Catalog. Every grant, every assignment must use account-level groups created via the Account SCIM API.
+1. **ONLY account-level SCIM groups.** Workspace-local groups are invisible to Unity Catalog. Every grant, every assignment must use account-level groups, created in Terraform with `databricks_group` on the account-level provider.
 2. **Group-only grants.** Never grant catalog/schema/table permissions to individual users. Always grant to groups. This is the only auditable, maintainable pattern.
 3. **Service principals for all automated jobs.** CI/CD pipelines, scheduled jobs, and orchestration must use service principals, not user identities. User tokens expire, users leave the org, and user-based jobs break silently.
 4. **Least-privilege admin model.** Only the platform team gets ADMIN on workspaces. Everyone else gets USER. Data access is controlled through UC grants, not workspace roles.
@@ -58,33 +52,64 @@ This is the default recommendation for multi-environment deployments. Adjust bas
 
 ## Workflow: Create groups and users
 
-### Step 1: Create account-level groups via Account SCIM API
-
-Create groups at the account level. These are visible across all UC-enabled workspaces automatically.
+All identities are Terraform resources on the **account-level provider** (`host` = the account console URL, `account_id` set). Never create or delete them with SCIM API calls or `databricks account ... create|delete`; those are for reads only (listing what exists).
 
 Account console URLs by cloud:
 - **Azure:** accounts.azuredatabricks.net
 - **AWS:** accounts.cloud.databricks.com
 - **GCP:** accounts.gcp.databricks.com
 
-Before creating, list existing groups to avoid conflicts. Account-level groups persist even after workspaces are deleted.
+### Step 1: Create account-level groups
+
+```hcl
+resource "databricks_group" "data_engineers" {
+  provider     = databricks.accounts
+  display_name = "data-engineers"
+}
+```
+
+These are visible across all UC-enabled workspaces automatically. Before creating, list existing groups (`databricks account groups list`) to avoid conflicts. Account-level groups persist even after workspaces are deleted; reference existing ones with `data "databricks_group"` instead of creating them.
 
 ### Step 2: Create users
 
-Create users at the account level via SCIM. Users need a valid email (userName) and displayName.
+```hcl
+resource "databricks_user" "jane" {
+  provider     = databricks.accounts
+  user_name    = "jane@example.com"   # valid email
+  display_name = "Jane Doe"
+}
+```
+
+If users are provisioned from the customer's IdP (SCIM provisioning connector), do not also manage them in Terraform; use `data "databricks_user"` to reference them.
 
 ### Step 3: Add users to groups
 
-Add users as members of the appropriate groups. A user can belong to multiple groups. Group membership determines all access -- workspace assignment, catalog grants, schema permissions.
+```hcl
+resource "databricks_group_member" "jane_engineers" {
+  provider  = databricks.accounts
+  group_id  = databricks_group.data_engineers.id
+  member_id = databricks_user.jane.id
+}
+```
+
+A user can belong to multiple groups. Group membership determines all access -- workspace assignment, catalog grants, schema permissions.
 
 ## Workflow: Service principals
 
 ### Per-environment service principals
 
-Create one SP per environment for CI/CD pipelines:
+Create one SP per environment for CI/CD pipelines, as `databricks_service_principal` resources on the account-level provider:
 - `{prefix}-cicd-dev`
 - `{prefix}-cicd-stg`
 - `{prefix}-cicd-prod`
+
+```hcl
+resource "databricks_service_principal" "cicd" {
+  provider     = databricks.accounts
+  for_each     = toset(["dev", "stg", "prod"])
+  display_name = "${var.prefix}-cicd-${each.key}"
+}
+```
 
 Each SP gets added to the appropriate groups for its environment (e.g., cicd-dev joins data-engineers in dev workspace).
 
@@ -156,16 +181,17 @@ resource "databricks_grants" "catalog" {
 Customers sometimes hand you a literal placeholder string for the Databricks account ID — `xxxxxxxx-xxxx-...`, `abcd1234`, `<your-account-id>`, or just a free-text "I don't have it handy, use the default". **All of those should fail the intake check, not the apply.** Account IDs are UUIDs (8-4-4-4-12 hex). Anything that doesn't match `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}` is a placeholder.
 
 When this happens, do NOT plug a "well-known" account ID from a prior deploy without confirming. Either:
-- Pull it yourself from the customer's account console (`accounts.cloud.databricks.com` or `accounts.azuredatabricks.net` → top-right user menu → "Account ID"), OR
-- Ask the customer to pull it and paste it back, OR
-- For internal Databricks demo-eng work specifically, look up the demo account ID via your own auth (`databricks current-user me --profile <my-account-profile>` — config block has `account_id`).
+- Ask the customer for it: account console (`accounts.cloud.databricks.com`, `accounts.azuredatabricks.net` or `accounts.gcp.databricks.com`) → top-right user menu → "Account ID", then paste it back, OR
+- Read it from a Terraform variable the customer provides (e.g. `var.databricks_account_id`) and confirm it back to them.
+
+Never read it out of CLI config or credential files.
 
 A wrong account ID can make the apply succeed against the *wrong* account silently — far worse than a hard failure on a placeholder.
 
 ## Error handling
 
 - **"SCIM conflict"** -- the user or group already exists at the account level. List first, then update the existing object instead of creating a new one.
-- **"Group with name X already exists"** -- account-level groups persist across deployments AND workspace deletions. **Always list existing groups first** via `GET /api/2.0/accounts/{id}/scim/v2/Groups` before creating. If the group exists, use `data.databricks_group` (data source) instead of `databricks_group` (resource) in Terraform. Alternatively, delete the stale group via SCIM API if it's from a previous deployment. Do NOT blindly create groups without checking — SCIM conflicts halt the entire terraform apply.
+- **"Group with name X already exists"** -- account-level groups persist across deployments AND workspace deletions. **Always list existing groups first** (read-only: `databricks account groups list`, or `GET /api/2.0/accounts/{id}/scim/v2/Groups`) before creating. If the group exists, use `data.databricks_group` (data source) instead of `databricks_group` (resource) in Terraform. If it is a stale group from a previous deployment that Terraform manages, remove it from the configuration and `terraform apply` (through the approval gate); if it is not in Terraform state, ask the customer before importing or deleting it. Do NOT blindly create groups without checking — SCIM conflicts halt the entire terraform apply.
 - **"permissions are [...] but have to be [...]"** -- you used a legacy privilege name. Switch to modern names: USE_CATALOG, USE_SCHEMA, CREATE_TABLE, CREATE_FUNCTION, CREATE_SCHEMA, SELECT, MODIFY.
 - **"Principal does not exist" on `databricks_permissions` for a freshly-created account group** -- account-level SCIM groups created in the same `terraform apply` are visible to the UC plane (`databricks_grants`) immediately, but the **workspace ACL plane** (`databricks_permissions` on `sql_endpoint`, `cluster`, `job`, etc.) takes 5–10 minutes to see the new group. Symptom: UC grants succeed, then a workspace-resource grant a few resources later fails with `"Principal: GroupName(name=...) does not exist"`. **Three fixes:** (a) use `databricks_grants` only and let the customer set workspace-resource permissions in the UI later, (b) add `time_sleep { create_duration = "10m" }` between the group creation and the `databricks_permissions` resource, or (c) split into two `terraform apply` runs (group + UC grants in run 1, workspace ACLs in run 2).
 - **Customer claims "the group already exists" but it doesn't** -- happens when the customer is thinking of a group that exists in another workspace, in their IdP, or in a stale memory of a prior deployment. Always verify with `databricks account groups list --output json | jq '.[] | select(.displayName == "X")'` before deciding to use `data.databricks_group` vs `databricks_group`. If the group genuinely doesn't exist yet in the Databricks account, create it with `databricks_group` and bring the customer along.
