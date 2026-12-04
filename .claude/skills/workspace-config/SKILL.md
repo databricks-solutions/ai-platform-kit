@@ -51,6 +51,14 @@ Control what users can configure when creating clusters.
 
 Example restrictions: fix Spark version to a specific LTS release, allowlist specific node types, cap max_workers to prevent runaway costs.
 
+- **A `range` on `num_workers` / `autoscale.max_workers` makes that attribute required.** To allow both fixed-size and autoscaling clusters, set `"isOptional": true` on those rules.
+- **Enforce each tag key in one place:** don't fix the same key in a policy and in AWS workspace `custom_tags` (conflicting policy tags can make clusters invalid).
+
+**Known provider/API quirks:**
+- New workspaces auto-create a **Serverless Starter Warehouse** (users have CAN_USE, no tags): import and restrict it, or delete it, if policies must cover all compute.
+- Account-level **Personal Compute** is ON by default and bypasses custom policies: disable it (account console, Settings > Feature enablement) or override the `personal-vm` policy family.
+- `databricks_alert_v2.parent_path` must be `/Workspace/...`-prefixed, otherwise apply fails with "Provider produced inconsistent result".
+
 ## Secret scopes
 
 Store sensitive values (API keys, connection strings, passwords) that notebooks and jobs can reference without exposing plaintext.

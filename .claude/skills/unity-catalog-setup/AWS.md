@@ -146,6 +146,11 @@ resource "aws_s3_bucket_ownership_controls" "uc" {
 }
 ```
 
+### SSE-KMS / CMK-encrypted buckets
+
+- The UC IAM role needs `kms:Decrypt`, `kms:Encrypt`, `kms:GenerateDataKey*` on the key ARN, or storage credential / external location validation fails on write.
+- The KMS key policy must also allow the UC role; keep key administration in a separate statement for admin principals.
+
 ## Vending Machine Metastore
 
 Many AWS accounts have an auto-provisioned (vending machine) metastore with no storage root URL. This has critical limitations:
@@ -181,7 +186,7 @@ CREATE CATALOG stg MANAGED LOCATION 's3://<prefix>-catalog-stg/';
 CREATE CATALOG prod MANAGED LOCATION 's3://<prefix>-catalog-prod/';
 ```
 
-Use `CREATE CATALOG ... MANAGED LOCATION` (SQL), NOT `storage_root` in the REST API. `MANAGED LOCATION` correctly ties the catalog to the external location path. Data lands in `s3://bucket/__unitystorage/catalogs/<uuid>/`.
+Use `CREATE CATALOG ... MANAGED LOCATION` (SQL), NOT `storage_root` in the REST API. In Terraform, `databricks_catalog.storage_root` is the managed location and is fine. `MANAGED LOCATION` correctly ties the catalog to the external location path. Data lands in `s3://bucket/__unitystorage/catalogs/<uuid>/`.
 
 **6. Grant access:**
 ```sql

@@ -33,6 +33,8 @@ gs://<prefix>-catalog-prod/
 
 GCP UC uses a Databricks-managed service account that is auto-generated when you create the metastore data access credential. You do not create an IAM role manually -- Databricks provisions a GCP service account for you.
 
+Only for a **dedicated** metastore you create here; an existing metastore you attach to already has its default data access.
+
 ```hcl
 resource "databricks_metastore_data_access" "this" {
   provider     = databricks.workspace
@@ -41,6 +43,8 @@ resource "databricks_metastore_data_access" "this" {
   is_default   = true
 
   databricks_gcp_service_account {}
+
+  depends_on = [data.databricks_current_metastore.this]   # propagation gate, see below
 }
 ```
 
@@ -151,21 +155,54 @@ resource "databricks_external_location" "raw_readonly" {
 }
 ```
 
-## Detect orphan metastores in the region
+## Metastore assignment on GCP: new workspaces auto-bind to the default regional metastore
 
-Each Databricks region can have at most one metastore per workspace. If an orphan metastore exists in your target region (created by another team, never properly torn down), workspace-assignment can auto-bind it instead of the new metastore you just created. The result: UC objects land in your new bucket but reference the wrong `metastore_id`.
+On GCP a new workspace is bound **at creation** to the account's metastore in that region (often an auto-provisioned default). Which metastore to use is decided in `SKILL.md` → *Metastore decision*; this section makes the choice stick in Terraform.
 
-**Always check first:**
+- **Attaching to the metastore the workspace auto-bound to:** still declare `databricks_metastore_assignment` with that id (so it is in state) and keep the gate below.
+- **Any other metastore (existing or dedicated):** after the assignment applies, the workspace-side view lags 1–3 minutes. Workspace-level UC resources created in that window fail (`Storage Credential '…' does not exist`, `metastore_id must be empty or equal to the metastore id assigned to the workspace`). Gate them:
 
-```bash
-databricks account metastores list --json | \
-  jq '.metastores[] | select(.region=="<your-region>") | {metastore_id, name, storage_root, created_at, owner}'
+```hcl
+resource "databricks_metastore_assignment" "this" {
+  provider     = databricks.mws
+  workspace_id = databricks_mws_workspaces.this.workspace_id
+  metastore_id = databricks_metastore.this.id          # or var.existing_metastore_id
+}
+
+resource "time_sleep" "metastore_propagation" {
+  depends_on      = [databricks_metastore_assignment.this]
+  create_duration = "120s"
+}
+
+data "databricks_current_metastore" "this" {
+  provider   = databricks.workspace
+  depends_on = [time_sleep.metastore_propagation]
+  lifecycle {
+    postcondition {
+      # id is the bound metastore id ("no_metastore" if none). On a deferred read it is unknown at plan,
+      # so the check is deferred to apply instead of failing the plan.
+      condition     = self.id == databricks_metastore_assignment.this.metastore_id
+      error_message = "Workspace still bound to another metastore; wait a minute and re-apply (do NOT reassign via CLI)."
+    }
+  }
+}
 ```
 
-Decision tree:
-- **No metastore in region** — safe to create
-- **One metastore with a clear owner + recent storage_root** — coordinate with the owner; reuse if possible
-- **One metastore with `storage_root: null` or unknown owner** — orphan. Either adopt it (point your TF at the existing `metastore_id`) or `terraform state rm` your `databricks_metastore_assignment` after the assignment lands on the orphan and re-apply to force-rebind to your new metastore.
+Put `depends_on = [data.databricks_current_metastore.this]` on **every workspace-level UC resource**: `databricks_metastore_data_access`, `databricks_storage_credential`, `databricks_external_location`, `databricks_catalog`, `databricks_schema`, `databricks_grants`, `databricks_workspace_binding`.
+
+**If the gate still fails after >10 minutes**, re-create the assignment and the wait together. This is a remote mutation: run it through the approval gate, and apply only after reviewing a plan that shows exactly these two replacements:
+
+```bash
+terraform plan -out=tfplan \
+  -replace=databricks_metastore_assignment.this -replace=time_sleep.metastore_propagation
+terraform apply tfplan
+```
+
+Rules:
+- **Never fix the binding with `databricks account metastore-assignments update` or a raw API call**; it drifts from state. Re-apply instead.
+- **Never `-target` the assignment**; on GCP a targeted apply can plan a replacement of `databricks_mws_workspaces` (see `../platform-provisioning/gcp-2-deploy.md`).
+- **SQL warehouses cache the metastore.** If one was running while the binding changed, restart it and confirm `SELECT current_metastore()` before verification.
+- Tearing down a dedicated metastore needs `force_destroy = true` on `databricks_metastore`, which deletes all its catalogs: explicit customer approval only.
 
 ## Metastore owner when impersonation-created
 

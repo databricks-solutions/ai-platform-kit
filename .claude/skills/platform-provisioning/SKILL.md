@@ -139,7 +139,7 @@ Once you know the cloud (read the cloud-specific file AWS.md/AZURE.md/GCP.md), v
 - IAM role / access connector names: auto-generate
 - Schemas: create bronze, silver, gold (medallion) in each catalog
 - Network: VNet/VPC injection + no public IP (Secure Cluster Connectivity) as the default
-- Metastore: self-managed with own storage (never rely on auto-provisioned/vending-machine metastore)
+- Metastore: self-managed with own storage (never rely on auto-provisioned/vending-machine metastore). Attach-existing vs dedicated: *Metastore decision* in `../unity-catalog-setup/SKILL.md`.
 - Service principals for CI/CD: create per-env if multi-environment
 - **Terraform only.** All persistent resources and settings go through Terraform: workspaces, metastore assignments, UC catalogs, external locations and their workspace bindings, bucket and storage policies, SQL warehouses, cluster policies, secret scopes, IP access lists, and workspace settings such as `enableIpAccessLists`. Verification objects too (the `verify/` layer in `deployment-verification`). CLI and REST API calls are for reads (`list`, `get`, status checks) and for triggering verification runs. If something cannot be done in Terraform, say so in the plan, get explicit approval for the manual step, and record it in the handover so it can be imported later. The one carve-out is the "UC via SDK/API (No Terraform)" workflow in `unity-catalog-setup/SKILL.md`, only for customers who do not use Terraform, by explicit choice stated in the plan.
 - See `unity-catalog-setup` skill (especially the cloud-specific file) for detailed storage patterns, external location hygiene, and role assignments

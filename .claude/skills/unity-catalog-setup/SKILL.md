@@ -24,6 +24,7 @@ If the customer hasn't provided a prefix, derive one from their workspace name o
 Apply MODERATE pushback. Ask clarifying questions when the request is ambiguous, but execute immediately when requirements are clear.
 
 **Must-ask if not specified:**
+- No metastore decision made --> run the **Metastore decision** below (discover first, then ask). Never assume "create a new one".
 - No storage strategy mentioned --> ask: "Do you want a self-managed metastore with your own storage, or are you using the Databricks-managed (vending machine) metastore?" Then recommend self-managed.
 - No environment strategy mentioned --> ask: "Single catalog or per-environment catalogs (dev/stg/prod)?"
 
@@ -46,8 +47,7 @@ Cleanup is limited to resources this workflow created; never delete pre-existing
 
 These are the recommended production design. Apply them unless the user explicitly requests otherwise.
 
-- **Single metastore per region** -- shared across all workspaces in that region. Never create multiple metastores in the same region.
-  - **Orphan-metastore reality check:** sandbox / shared-tenant accounts often have *many* orphan metastores in a region — created by prior deploys, never cleaned up, no workspace bound. The "one metastore per region" rule is for the customer's *intended* state, not a fact about the current state. Before deploying, list the existing region metastores: `databricks account metastores list -o json | jq '.[] | select(.region=="<region>")'`. If you find orphans (no `default_data_access_config_id`, no workspace assignments, broken `storage_root`), DO NOT silently reuse them — they may have stale credentials or unreachable storage. Three valid recovery paths: (a) ask the customer to take ownership of the cleanest one and reuse it; (b) ask the customer to delete the orphans (`databricks account metastores delete <id> --force`) and create a fresh one; (c) name the new metastore distinctively (`<prefix>-metastore-<region>-<date>`) and document in the transcript that orphans were left in place. Never just attach to whichever metastore happens to come back first from a `list` call.
+- **One metastore per region, shared by all workspaces in that region** -- the target state, not an API limit (some accounts hold many). A new workspace normally **attaches to the existing regional metastore**; see *Metastore decision* below.
 - **Self-managed metastore with own storage** -- deploy your own S3 bucket / ADLS container / GCS bucket. Never rely on vending machine for production.
 - **Metastore owner = an admin group, never the deployer.** Set `owner` (e.g. `owner = databricks_group.uc_admins.display_name`) on `databricks_metastore`, `databricks_catalog` and `databricks_external_location` to an account-level admin group, and put the deployer SP in that group so it keeps its rights. Existing deployer-owned metastore → set `owner` in Terraform (import first if unmanaged) and re-apply; don't change ownership with the CLI.
 - **Per-environment catalogs with dedicated storage accounts/buckets** (MUST for multi-env). Each catalog (dev/stg/prod) gets its own storage account (ADLS) / S3 bucket / GCS bucket. This is not optional for production — it isolates blast radius, enables independent RBAC, and prevents cross-environment data leakage. Never share a single storage account across catalogs.
@@ -70,6 +70,17 @@ These are the recommended production design. Apply them unless the user explicit
 - **Service principals for jobs** -- not user identities. Per-env SPs for CI/CD pipelines.
 - **Group-only grants** -- every UC permission goes to a group, never a user. Easier to audit, easier to rotate.
 - **Modern privilege names** -- USE_CATALOG (not USAGE), USE_SCHEMA (not USAGE), CREATE_TABLE (not CREATE). Old names are rejected by the API.
+
+## Metastore decision (do this at intake, before the plan)
+
+1. **Discover** (read-only): `databricks account metastores list -o json | jq '.[] | select(.region=="<region>") | {metastore_id, name, owner, storage_root, created_at}'`, plus `databricks account metastore-assignments list <metastore_id>` per candidate. Classify:
+   - **Reuse candidate** = self-managed: customer-owned `storage_root`, known owner, workspace assignments.
+   - **Not for production** = auto-provisioned / vending-machine / default metastore without customer storage (on GCP the auto-bound regional default is often one), even if it is the only one.
+   - **Orphan** = no assignments, missing or broken storage root, unknown owner. Reuse only after the customer takes ownership.
+2. **Default: attach to the existing self-managed regional metastore.** One reuse candidate: show its name + id and confirm. In Terraform, do not declare `databricks_metastore`; pass the existing id to `databricks_metastore_assignment`. New catalogs still get their own storage, so isolation is unchanged.
+3. **Dedicated metastore only when** the region has no reuse candidate, the customer wants isolation (tenant / compliance boundary), or the environment instructions say so (e.g. a sandbox account where each deployment must be self-contained). Name it `<prefix>-metastore-<region>` and state the reason in the plan.
+4. **Several candidates or only orphans:** never pick silently or take the first `list` result. Show them and ask, or recommend dedicated.
+5. **Never fix a Terraform-managed assignment with the CLI or raw API**; fix the Terraform and re-apply. Cloud propagation gotchas (GCP auto-bind) are in the cloud file.
 
 ## Workflow: UC via Terraform
 
@@ -94,8 +105,8 @@ Fetch reference patterns from the Databricks Terraform repos before writing any 
 
 For existing workspaces where the customer explicitly does not want Terraform. The kit default is Terraform for every persistent resource (use the workflow above); these calls are the reference for that exception and still go through the approval gate.
 
-**Step 1: Create metastore (account API)**
-One metastore per region. Check if one already exists first.
+**Step 1: Create metastore (account API) -- only if the Metastore decision above chose "dedicated"**
+Otherwise skip to Step 3 and assign the existing regional metastore.
 ```
 POST /api/2.0/accounts/{account_id}/metastores
 {"metastore_info": {"name": "...", "storage_root": "s3://... or abfss://... or gs://...", "region": "..."}}

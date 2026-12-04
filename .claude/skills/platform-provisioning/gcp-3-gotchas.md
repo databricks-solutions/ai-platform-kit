@@ -1,6 +1,6 @@
 # GCP — Gotchas
 
-Sharp edges that have bitten real deploys. Each one is a real finding from actual deployments.
+Sharp edges that have bitten real deploys.
 
 ## `custom_tags` is AWS-only on `databricks_mws_workspaces`
 
@@ -66,16 +66,22 @@ Setting up UC on GCP generates TWO different Databricks-managed service accounts
 
 They are SEPARATE identities with separate emails. You must grant bucket IAM to the right one. See [`../unity-catalog-setup/GCP.md`](../unity-catalog-setup/GCP.md) for the full pattern.
 
-## Metastore-assignment race condition
+## New workspaces auto-bind to the default regional metastore
 
-When you create both a new metastore and immediately assign it to a workspace in the same apply, you can race against any orphan metastore that exists in the region. The orphan auto-binds first, then your assignment lands on top, and UC objects can end up routed against the orphan. Symptom: catalog data lands in the right bucket but `metastore_id` references the wrong UUID.
+On GCP a new workspace is bound **at creation** to the account's metastore in that region. Assigning a different one takes 1–3 minutes to reach the workspace, and workspace-level UC resources created in that window fail (`Storage Credential … does not exist`, `metastore_id must be … equal to the metastore id assigned to the workspace`). Which metastore to use: *Metastore decision* in `../unity-catalog-setup/SKILL.md`. The Terraform gate and rules (no CLI reassignment, no `-target`): `../unity-catalog-setup/GCP.md`.
 
-Detection:
+## Firewall naming: not `db-<subnet-name>-ingress`, and names are project-global
+
+Databricks creates and owns a firewall rule named `db-<subnet-name>-ingress` when it launches a BYO VPC workspace; pre-creating one in Terraform makes launch fail with `compute.firewalls.update` errors. Name your intra-subnet rule something else (e.g. `${var.prefix}-intra-subnet`). Firewall names are project-global, so subnet names must be unique across regions in a project.
+
+## Failed workspace launch leaves `databricks_mws_networks` "in use"
+
+After a failed launch the network configuration stays attached to the failed workspace, and a retry errors with `in use by another workspace`. Replace it with the retry (use your own resource address), through the approval gate and only after reviewing a plan that shows the replacement:
+
 ```bash
-databricks account metastores list --json | jq '.metastores[] | select(.region=="<region>") | {metastore_id, name, storage_root, created_at}'
+terraform plan -out=tfplan -replace=databricks_mws_networks.byovpc
+terraform apply tfplan
 ```
-
-If there's a metastore in the target region with `storage_root: null` or no recognizable owner, treat it as orphan. Either reassign via `metastore_assignment` PATCH, or `terraform state rm` the assignment + re-apply to force-rebind.
 
 ## GCS label-value character restrictions
 

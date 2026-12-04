@@ -213,6 +213,11 @@ Not all AWS regions are supported by Databricks. Notable unsupported: **eu-north
 
 If using KMS CMK for workspace encryption, the key policy must also grant EC2/EBS permissions for cluster volume encryption. Add a statement allowing the account root principal `kms:CreateGrant`, `kms:Decrypt`, `kms:DescribeKey`, `kms:Encrypt`, `kms:GenerateDataKey*`, `kms:ReEncrypt*` with condition `kms:CallerAccount` = your account ID.
 
+### Known provider/API quirks
+
+- **ENTERPRISE-only accounts:** `pricing_tier = "PREMIUM"` fails with `Feature tier PREMIUM is unavailable ... available tiers: ENTERPRISE`; confirm the account's tier at intake and plan with it.
+- **IAM tag keys are case-insensitive:** `Owner` vs `owner` across `default_tags` / resource `tags` collide and cause perpetual diffs; pick one casing, and use the `aws` provider's `ignore_tags` for out-of-band auto-taggers.
+
 ### Workspace import limitation
 
 `databricks_mws_workspaces` cannot be imported after creation if Terraform state is lost. If the workspace exists but is missing from state, reference it by URL/ID in locals. Use `terraform state rm` to clean up stale references.
