@@ -15,6 +15,8 @@ Map the customer's answers from the intake questions to these deployment types:
 
 **Default recommendation: Customer-managed VPC (BYOVPC)** with Secure Cluster Connectivity. This is the standard production setup. Escalate to private link only if the customer's answers indicate they need it.
 
+**Check available tiers before planning.** Some AWS Databricks accounts only offer ENTERPRISE: workspace creation with `pricing_tier = "PREMIUM"` fails with `Feature tier PREMIUM is unavailable ... available tiers: ENTERPRISE`. Confirm the account's tier in the account console up front, plan with the tier it actually offers, and tell the customer.
+
 ## AWS Permissions Pre-check
 
 Verify the customer has these permissions BEFORE writing any Terraform. If they don't, tell them exactly what's missing.
