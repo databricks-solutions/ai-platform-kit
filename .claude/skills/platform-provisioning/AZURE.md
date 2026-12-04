@@ -91,6 +91,81 @@ provider "databricks" {
 
 **GOTCHA: Always set `auth_type = "azure-cli"` explicitly.** Without it, the provider may pick up OAuth M2M credentials from `~/.databrickscfg` DEFAULT profile, causing auth failures or targeting the wrong account.
 
+## Workspace storage is in scope for "no public storage" and CMK
+
+The workspace has its own storage account (`dbstorage...`, the DBFS root, in the managed resource group). Hardening only the UC storage account does NOT satisfy the requirement. This section is the single reference for the workspace storage account; UC storage is in `unity-catalog-setup/AZURE.md` ("Storage network hardening and CMK").
+
+- **"No public storage access" agreed:** set `default_storage_firewall_enabled = true` and `access_connector_id` on `azurerm_databricks_workspace`. Requires VNet injection, `no_public_ip = true`, premium, and an access connector OUTSIDE the managed RG. Add `dfs` and `blob` private endpoints to the workspace storage account on a separate `/28` PE subnet (not the two Databricks subnets), plus the matching private DNS zones (reuse them if UC storage already created them). Serverless reaches it through the Databricks-managed network security perimeter or an NCC private endpoint rule.
+- **"Own keys / CMK" agreed:** DBFS root CMK AND managed-disk CMK are both mandatory. Add managed-services CMK when the customer asked for CMK on notebooks/artifacts.
+- If any workspace storage stays out of scope, tell the customer which one and why, get their decision, and record it in the handover. Never drop it silently.
+
+```hcl
+locals {
+  # Azure storage account names: 3-24 chars, lowercase letters and digits only
+  dbfs_storage_account_name = substr(replace(lower("dbstorage${var.prefix}"), "/[^a-z0-9]/", ""), 0, 24)
+}
+
+resource "azurerm_databricks_workspace" "this" {
+  # ...sku = "premium", VNet injection, no_public_ip = true...
+  default_storage_firewall_enabled                    = true
+  access_connector_id                                 = azurerm_databricks_access_connector.this.id  # not in the managed RG
+  customer_managed_key_enabled                        = true    # DBFS root CMK (key resources below)
+  managed_disk_cmk_key_vault_key_id                   = azurerm_key_vault_key.disk.id
+  managed_disk_cmk_rotation_to_latest_version_enabled = true
+  custom_parameters {
+    # ...subnets, virtual_network_id...
+    storage_account_name = local.dbfs_storage_account_name   # fixed name so the PEs below can target it
+  }
+}
+
+resource "azurerm_private_endpoint" "dbfs" {
+  for_each            = toset(["dfs", "blob"])
+  name                = "${var.prefix}-dbfs-${each.key}-pe"
+  resource_group_name = var.resource_group_name       # not the managed RG
+  location            = var.location
+  subnet_id           = azurerm_subnet.pe.id          # separate /28
+  private_service_connection {
+    name                           = "${var.prefix}-dbfs-${each.key}"
+    private_connection_resource_id = "${azurerm_databricks_workspace.this.managed_resource_group_id}/providers/Microsoft.Storage/storageAccounts/${local.dbfs_storage_account_name}"
+    subresource_names              = [each.key]
+    is_manual_connection           = false
+  }
+  private_dns_zone_group {
+    name                 = each.key
+    private_dns_zone_ids = [azurerm_private_dns_zone.storage[each.key].id]
+  }
+}
+
+# DBFS root CMK: grant the workspace storage identity, then assign the key
+resource "azurerm_key_vault_access_policy" "dbfs" {
+  key_vault_id    = azurerm_key_vault.this.id
+  tenant_id       = azurerm_databricks_workspace.this.storage_account_identity[0].tenant_id
+  object_id       = azurerm_databricks_workspace.this.storage_account_identity[0].principal_id
+  key_permissions = ["Get", "WrapKey", "UnwrapKey"]
+}
+
+resource "azurerm_key_vault_key" "dbfs" {
+  name         = "${var.prefix}-dbfs-cmk"
+  key_vault_id = azurerm_key_vault.this.id
+  key_type     = "RSA"
+  key_size     = 2048
+  key_opts     = ["wrapKey", "unwrapKey"]
+  depends_on   = [azurerm_key_vault_access_policy.deployer]   # Key Vault + deployer policy: unity-catalog-setup/AZURE.md step 4
+}
+
+resource "azurerm_databricks_workspace_root_dbfs_customer_managed_key" "this" {
+  workspace_id     = azurerm_databricks_workspace.this.id
+  key_vault_key_id = azurerm_key_vault_key.dbfs.id
+  depends_on       = [azurerm_key_vault_access_policy.dbfs]
+}
+```
+
+- Grant the DES identity on the Key Vault too (see "CMK for managed disks" below).
+- Apply order: the workspace first (it creates `storage_account_identity`), then the access policy, then the DBFS key assignment. If the identity is not populated on the first pass, apply again. `key_vault_id` on the DBFS key resource is only needed when the Key Vault is in another subscription.
+- Enabling the firewall on an existing workspace deletes the access connector in the managed RG; remap any external locations that used it first.
+
+**Read-back before handover** on both the UC account AND the `dbstorage...` account: `az storage account show -g <rg> -n <account> --query "{public:publicNetworkAccess, default:networkRuleSet.defaultAction, keySource:encryption.keySource}"`. Expect `public = Disabled` (or `default = Deny`) and, when CMK was agreed, `keySource = Microsoft.Keyvault`. Also check `az databricks workspace show -g <rg> -n <ws> --query "{fw:defaultStorageFirewall, disk:encryption.entities.managedDisk.keySource}"` returns `Enabled` and `Microsoft.Keyvault`. Any `Enabled`/`Allow`/`Microsoft.Storage` result is a failed requirement, not a note.
+
 ## Gotchas
 
 ### Tenant mismatch
@@ -157,7 +232,7 @@ resource "azurerm_key_vault_access_policy" "managed_disk" {
 }
 ```
 
-Without this, classic clusters fail with "Azure key vault key is not found to unwrap the encryption key." Serverless is unaffected. Use access policies (not RBAC) on the Key Vault — do NOT set `enable_rbac_authorization = true` if using access policies for the DES identity. Do the same for `storage_account_identity` if using DBFS CMK.
+Without this, classic clusters fail with "Azure key vault key is not found to unwrap the encryption key." Serverless is unaffected. Use access policies (not RBAC) on the Key Vault — do NOT set `enable_rbac_authorization = true` if using access policies for the DES identity. Do the same for `storage_account_identity` if using DBFS CMK. The DBFS root CMK resources are under "Workspace storage is in scope" above.
 
 ### Catalog isolation_mode cannot be set during creation
 

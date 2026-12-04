@@ -1,6 +1,6 @@
 # GCP — Gotchas
 
-Sharp edges that have bitten real deploys. Each one is a real finding from stress runs or field engagements.
+Sharp edges that have bitten real deploys. Each one is a real finding from actual deployments.
 
 ## `custom_tags` is AWS-only on `databricks_mws_workspaces`
 
@@ -96,11 +96,11 @@ Databricks SQL warehouse tag values match `^([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z
 
 ## BANNED workspace name reuse delay
 
-Deleting a workspace puts the name in a `BANNED` state for approximately **1 hour**. You cannot reuse the name immediately after destroy. Either wait, or append a short random suffix to workspace names (`${var.prefix}-ws-${random_id.suffix.hex}`) so destroy/recreate cycles in stress tests and dev loops aren't blocked.
+Deleting a workspace puts the name in a `BANNED` state for approximately **1 hour**. You cannot reuse the name immediately after destroy. Either wait, or append a short random suffix to workspace names (`${var.prefix}-ws-${random_id.suffix.hex}`) so destroy/recreate cycles in dev loops aren't blocked.
 
 ## PREMIUM vs ENTERPRISE tier availability
 
-`pricing_tier = "PREMIUM"` may be unavailable in some GCP Databricks subscriptions (only ENTERPRISE offered). Ask the customer's account team if PREMIUM is rejected at apply time; do NOT silently downgrade. The intake skill should ask "PREMIUM or ENTERPRISE?" and surface the answer.
+`pricing_tier = "PREMIUM"` may be unavailable in some GCP Databricks subscriptions (only ENTERPRISE offered). Follow the "Pricing tier" rules in `SKILL.md` (derive, confirm, stop on a mismatch; never silently downgrade), and read back the created `pricing_tier` before reporting done.
 
 ## Customer ID intake check — project_id ≠ account_id
 
@@ -130,6 +130,10 @@ provider "databricks" {
 }
 ```
 Keep `google-id` on the account-level provider; switch only the workspace provider. Or transfer UC object ownership to the SA explicitly via the account API before workspace-level applies.
+
+## `databricks_mws_log_delivery` fails with `Invalid CredentialsId` on GCP
+
+The provider sends an empty `credentials_id`, and its docs describe only an AWS IAM role credential, so GCP log delivery through Terraform fails. Do NOT create a delivery configuration outside Terraform (account API call or `terraform import`): import is not supported, configurations cannot be deleted (only disabled), and at most two can be enabled, so a workaround leaves drift you cannot clear. Use `system.access.audit` instead, or escalate if system schemas cannot be enabled (see "Audit logs and system tables" in `../workspace-config/SKILL.md`).
 
 ## Cross-references
 

@@ -4,43 +4,40 @@ AWS-specific patterns, resources, and gotchas for Unity Catalog setup.
 
 ## IAM UC Role Setup
 
-AWS UC uses a cross-account IAM role with a trust policy that allows the Databricks UC master role and self-assume.
+AWS UC uses a cross-account IAM role. Its trust policy must allow (a) the Databricks UC master role and (b) the role itself (self-assume), both conditioned on `sts:ExternalId` = **the storage credential's external ID**. Databricks generates that ID when the storage credential is created ([docs](https://docs.databricks.com/aws/en/connect/unity-catalog/cloud-storage/s3/s3-external-location-manual)); do not hardcode the Databricks account ID as the ExternalId.
+
+Because the external ID only exists after the credential is created, the order is: storage credential (with the role ARN built as a string) → IAM role whose trust policy reads the credential's `external_id` → wait for IAM propagation → external locations. Terraform resolves this in one apply; no `null_resource` or AWS CLI trust edit is needed. The `databricks_aws_unity_catalog_assume_role_policy` data source generates the trust policy (UC master role + self-assume):
 
 ```hcl
-data "aws_iam_policy_document" "uc_assume_role" {
-  # Allow Databricks UC master role to assume this role
-  statement {
-    effect  = "Allow"
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "AWS"
-      identifiers = ["arn:aws:iam::414351767826:role/unity-catalog-prod-UCMasterRole-14S5ZJVKOTYTL"]
-    }
-    condition {
-      test     = "StringEquals"
-      variable = "sts:ExternalId"
-      values   = [var.databricks_account_id]
-    }
-  }
+data "aws_caller_identity" "current" {}
 
-  # Self-assume (required by Unity Catalog)
-  statement {
-    effect  = "Allow"
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "AWS"
-      identifiers = ["arn:aws:iam::${var.aws_account_id}:root"]
-    }
-    condition {
-      test     = "ArnLike"
-      variable = "aws:PrincipalArn"
-      values   = [local.uc_role_arn]
-    }
+locals {
+  uc_role_name = "${var.prefix}-uc-access"
+  # Built as a string: the credential must exist before the role, so it cannot reference aws_iam_role.
+  uc_role_arn  = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${local.uc_role_name}"
+}
+
+resource "databricks_storage_credential" "uc" {
+  provider = databricks.workspace
+  name     = "${var.prefix}-uc-credential"
+  aws_iam_role {
+    role_arn = local.uc_role_arn
   }
+}
+
+data "databricks_aws_unity_catalog_assume_role_policy" "uc" {
+  aws_account_id = data.aws_caller_identity.current.account_id
+  role_name      = local.uc_role_name
+  external_id    = databricks_storage_credential.uc.aws_iam_role[0].external_id
+}
+
+resource "aws_iam_role" "uc" {
+  name               = local.uc_role_name
+  assume_role_policy = data.databricks_aws_unity_catalog_assume_role_policy.uc.json
 }
 ```
 
-The IAM policy on the role needs S3 actions on the metastore bucket **plus `sts:AssumeRole` on the role's own ARN**. Both pieces are required — the trust policy alone is NOT sufficient.
+The role's permissions policy needs S3 actions on every UC bucket **plus `sts:AssumeRole` on the role's own ARN**. Both the trust policy and this permission are required. This is the canonical UC action list (from the Databricks docs above); use it for the metastore bucket and every catalog bucket:
 
 ```hcl
 data "aws_iam_policy_document" "uc_role_inline" {
@@ -49,46 +46,103 @@ data "aws_iam_policy_document" "uc_role_inline" {
     effect    = "Allow"
     actions   = [
       "s3:GetObject", "s3:PutObject", "s3:DeleteObject",
-      "s3:ListBucket", "s3:ListBucketMultipartUploads",
-      "s3:ListMultipartUploadParts", "s3:AbortMultipartUpload",
-      "s3:GetBucketLocation", "s3:GetBucketTagging", "s3:GetBucketAcl",
+      "s3:ListBucket", "s3:GetBucketLocation",
+      "s3:ListBucketMultipartUploads", "s3:ListMultipartUploadParts",
+      "s3:AbortMultipartUpload",
     ]
-    resources = [
-      aws_s3_bucket.metastore.arn,        "${aws_s3_bucket.metastore.arn}/*",
-      # plus per-catalog bucket ARNs
-    ]
+    resources = flatten([
+      for b in concat([aws_s3_bucket.metastore], values(aws_s3_bucket.catalog)) : [b.arn, "${b.arn}/*"]
+    ])
   }
 
-  # CRITICAL: self-assume must be in the INLINE policy too — UC validates by having
+  # CRITICAL: self-assume must be in the role's own policy too. UC validates by having
   # the role assume itself. Trust policy alone fails with "non self-assuming role".
   statement {
     effect    = "Allow"
     actions   = ["sts:AssumeRole"]
     resources = [local.uc_role_arn]
   }
+
+  # Only if the buckets use SSE-KMS: add kms:Decrypt, kms:Encrypt, kms:GenerateDataKey* on the key.
+  # For Auto Loader file events, add the S3 notification / SNS / SQS actions listed in the docs.
+}
+
+resource "aws_iam_role_policy" "uc" {
+  name   = "${var.prefix}-uc-access"
+  role   = aws_iam_role.uc.id
+  policy = data.aws_iam_policy_document.uc_role_inline.json
+}
+
+# IAM is eventually consistent: give the new trust policy time before UC validates it.
+resource "time_sleep" "uc_role_propagation" {
+  depends_on      = [aws_iam_role_policy.uc]
+  create_duration = "60s"
 }
 ```
 
-**Why both are required:** the trust policy says "this role MAY be assumed by ARN X"; the inline policy says "this role MAY call sts:AssumeRole on resource Y". UC's validation flow has the role call `sts:AssumeRole` against itself, which requires the *action* in its own inline policy in addition to the trust permission. If you only have the trust statement, `databricks_storage_credential.validate()` fails with `"IAM role for storage credential was found to be non self-assuming"`.
+Every `databricks_external_location` using this credential should `depends_on = [time_sleep.uc_role_propagation]`.
+
+**Why both are required:** the trust policy says "this role MAY be assumed by ARN X"; the permissions policy says "this role MAY call sts:AssumeRole on resource Y". UC's validation flow has the role call `sts:AssumeRole` against itself, which requires the *action* in its own policy in addition to the trust permission. If you only have the trust statement, `databricks_storage_credential.validate()` fails with `"IAM role for storage credential was found to be non self-assuming"`.
 
 ## S3 Bucket Setup
 
 - One bucket for the metastore root storage.
 - One bucket per environment for per-env catalogs.
-- All buckets: server-side encryption (AES256), public access blocked, versioning disabled (UC manages its own versioning).
+- All buckets: server-side encryption (AES256), public access blocked, versioning disabled (UC manages its own versioning), `BucketOwnerPreferred` object ownership (see gotchas).
 
 ```hcl
+locals {
+  catalog_envs = toset(["dev", "stg", "prod"])
+}
+
 resource "aws_s3_bucket" "metastore" {
   bucket        = "${var.prefix}-metastore"
   force_destroy = true
 }
 
-resource "aws_s3_bucket_public_access_block" "metastore" {
-  bucket                  = aws_s3_bucket.metastore.id
+resource "aws_s3_bucket" "catalog" {
+  for_each      = local.catalog_envs
+  bucket        = "${var.prefix}-catalog-${each.key}"
+  force_destroy = true
+}
+
+locals {
+  uc_buckets = merge({ metastore = aws_s3_bucket.metastore }, aws_s3_bucket.catalog)
+}
+
+resource "aws_s3_bucket_public_access_block" "uc" {
+  for_each                = local.uc_buckets
+  bucket                  = each.value.id
   block_public_acls       = true
   block_public_policy     = true
   ignore_public_acls      = true
   restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "uc" {
+  for_each = local.uc_buckets
+  bucket   = each.value.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket_versioning" "uc" {
+  for_each = local.uc_buckets
+  bucket   = each.value.id
+  versioning_configuration {
+    status = "Disabled"
+  }
+}
+
+resource "aws_s3_bucket_ownership_controls" "uc" {
+  for_each = local.uc_buckets
+  bucket   = each.value.id
+  rule {
+    object_ownership = "BucketOwnerPreferred"
+  }
 }
 ```
 
@@ -109,30 +163,13 @@ Many AWS accounts have an auto-provisioned (vending machine) metastore with no s
 This is the proven production pattern for multi-env catalogs on AWS:
 
 **1. One S3 bucket per environment:**
-```bash
-aws s3api create-bucket --bucket <prefix>-catalog-dev --region us-east-1
-aws s3api create-bucket --bucket <prefix>-catalog-stg --region us-east-1
-aws s3api create-bucket --bucket <prefix>-catalog-prod --region us-east-1
-```
+`aws_s3_bucket.catalog` (one per env, `for_each`) in [S3 Bucket Setup](#s3-bucket-setup) above. Create buckets in Terraform, never with `aws s3api`.
 
 **2. IAM policy on the UC role covering all catalog buckets:**
-One policy, one role. No separate roles needed per catalog.
-```json
-{
-  "Statement": [{
-    "Effect": "Allow",
-    "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetBucketLocation"],
-    "Resource": [
-      "arn:aws:s3:::<prefix>-catalog-dev", "arn:aws:s3:::<prefix>-catalog-dev/*",
-      "arn:aws:s3:::<prefix>-catalog-stg", "arn:aws:s3:::<prefix>-catalog-stg/*",
-      "arn:aws:s3:::<prefix>-catalog-prod", "arn:aws:s3:::<prefix>-catalog-prod/*"
-    ]
-  }]
-}
-```
+One policy, one role. No separate roles needed per catalog. The `uc_role_inline` policy document in [IAM UC Role Setup](#iam-uc-role-setup) already covers every catalog bucket with the canonical action list.
 
 **3. One storage credential (shared):**
-References the UC IAM role. Reuse across all catalogs.
+`databricks_storage_credential.uc` from [IAM UC Role Setup](#iam-uc-role-setup). Reuse across all catalogs.
 
 **4. External locations per bucket:**
 One external location per environment bucket: `s3://<prefix>-catalog-dev/`, etc.
@@ -161,25 +198,13 @@ Without `USE_CATALOG` + `USE_SCHEMA` + `SELECT` on `account users`, catalogs do 
 
 **Metastore limit per region.** Each account can have a limited number of metastores per region. If you hit "has reached the limit for metastores in region", reuse an existing metastore or delete unused ones.
 
-**Metastore assignment via REST API is unreliable.** The `PUT /api/2.0/accounts/{id}/workspaces/{ws_id}/metastores/{ms_id}` endpoint returns `Invalid UUID string` errors even with valid UUIDs. Use Terraform (`databricks_metastore_assignment`) instead -- it works reliably.
+**Assign metastores with Terraform, not REST.** Use `databricks_metastore_assignment`. Hand-rolled calls to `/api/2.0/accounts/{id}/workspaces/{ws_id}/metastores/{ms_id}` commonly fail with `Invalid UUID string` (`PUT` there updates an existing assignment; creating one is `POST` with a `{"metastore_assignment": {...}}` body).
 
 **SP needs explicit metastore permissions on foreign metastores.** If you assign a metastore someone else owns, the SP needs `CREATE_CATALOG`, `CREATE_EXTERNAL_LOCATION`, `CREATE_STORAGE_CREDENTIAL` grants on the metastore before it can create catalogs.
 
-**Storage credential creation requires the SP to own the metastore (or have CREATE_STORAGE_CREDENTIAL).** When the deploying SP is *not* the metastore owner and not an Account Admin, `databricks_storage_credential` creation fails with auth errors. Cleanest fix: transfer metastore ownership to the SP immediately after metastore creation:
+**Storage credential creation requires the SP to have rights on the metastore.** When the deploying SP is neither a metastore owner nor an Account Admin, `databricks_storage_credential` creation fails with auth errors. Don't make the SP the owner (the owner is an admin group, see `SKILL.md`): add the SP to that group, or grant it `CREATE_STORAGE_CREDENTIAL` / `CREATE_EXTERNAL_LOCATION` on the metastore with `databricks_grants`. Account Admin SPs need neither.
 
-```python
-from databricks.sdk import AccountClient
-from databricks.sdk.service.catalog import UpdateAccountsMetastore
-ac = AccountClient(profile="<account-profile>")
-ac.metastores.update(
-    metastore_id="<id>",
-    metastore_info=UpdateAccountsMetastore(owner="<sp-application-id>"),
-)
-```
-
-If you're following the canonical Account-Admin-SP pattern from `platform-provisioning/AWS.md`, no extra step is needed — Account Admin SPs implicitly own metastores they create.
-
-**IAM trust policy propagation race vs `databricks_external_location`.** After updating an IAM trust policy via `null_resource` + AWS CLI (e.g. to add the storage credential's auto-generated UUID as the `sts:ExternalId`), `databricks_storage_credential.validate()` may return PASS while a subsequent `databricks_external_location` create still 403s with `"AWS IAM role does not have READ permissions"`. The cause is eventual consistency on the IAM trust update (typically 30–60s). **Fix:** insert a `time_sleep { create_duration = "60s" }` between the trust update and the `external_location` resource, OR retry the apply once on 403.
+**IAM trust policy propagation race vs `databricks_external_location`.** After the IAM role's trust policy is created or updated with the storage credential's `external_id` (see [IAM UC Role Setup](#iam-uc-role-setup)), `databricks_storage_credential.validate()` may return PASS while a subsequent `databricks_external_location` create still 403s with `"AWS IAM role does not have READ permissions"`. The cause is eventual consistency on the IAM trust update (typically 30–60s). **Fix:** the `time_sleep.uc_role_propagation` resource above, with every `external_location` depending on it, OR retry the apply once on 403.
 
 **External location required for catalogs on foreign metastores.** If using a metastore with no storage root (vending machine) or one you do not own, you must create a storage credential + external location for your own S3 bucket first, then `CREATE CATALOG ... MANAGED LOCATION 's3://...'`.
 
@@ -189,7 +214,7 @@ If you're following the canonical Account-Admin-SP pattern from `platform-provis
 
 **AWS session token expiry.** AWS STS session tokens (from SSO or AssumeRole) expire after 1-12 hours. Unlike Azure CLI which auto-refreshes, expired AWS tokens cause immediate failures. Re-export fresh credentials before long Terraform runs.
 
-**Account-level groups on AWS.** Create groups via SCIM API at `accounts.cloud.databricks.com/api/2.0/accounts/{id}/scim/v2/Groups`. These are visible across all workspaces via UC identity federation. Grant catalog/schema permissions using these group names as principals.
+**Account-level groups on AWS.** Create groups in Terraform with `databricks_group` on the account-level provider (`https://accounts.cloud.databricks.com`); see `identity-governance/SKILL.md`. These are visible across all workspaces via UC identity federation. Grant catalog/schema permissions using these group names as principals.
 
 **Classic cluster UC access requires data_security_mode.** Classic clusters MUST have `data_security_mode` set to `SINGLE_USER` or `USER_ISOLATION` to access Unity Catalog tables. Without this, all UC queries return `[UC_NOT_ENABLED]`. This applies to verification tests and production clusters alike.
 

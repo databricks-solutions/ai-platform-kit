@@ -112,14 +112,28 @@ resource "databricks_catalog" "dev" {
 When the external location is read-only (e.g., a customer's existing data lake bucket that UC must NOT write to), you need **both** of these roles on the bucket for the storage credential's SA:
 
 ```hcl
+# Existing customer bucket: reference it, don't manage it
+data "google_storage_bucket" "raw_data" {
+  name = var.raw_data_bucket_name
+}
+
+# Dedicated credential so the read-only SA is separate from the read/write one
+resource "databricks_storage_credential" "read_only" {
+  provider  = databricks.workspace
+  name      = "${var.prefix}-raw-readonly-credential"
+  read_only = true
+
+  databricks_gcp_service_account {}
+}
+
 resource "google_storage_bucket_iam_member" "raw_reader_object" {
-  bucket = google_storage_bucket.raw_data.name
+  bucket = data.google_storage_bucket.raw_data.name
   role   = "roles/storage.objectViewer"
   member = "serviceAccount:${databricks_storage_credential.read_only.databricks_gcp_service_account[0].email}"
 }
 
 resource "google_storage_bucket_iam_member" "raw_reader_legacy" {
-  bucket = google_storage_bucket.raw_data.name
+  bucket = data.google_storage_bucket.raw_data.name
   role   = "roles/storage.legacyBucketReader"
   member = "serviceAccount:${databricks_storage_credential.read_only.databricks_gcp_service_account[0].email}"
 }
@@ -131,7 +145,7 @@ resource "google_storage_bucket_iam_member" "raw_reader_legacy" {
 resource "databricks_external_location" "raw_readonly" {
   provider        = databricks.workspace
   name            = "${var.prefix}-raw-readonly"
-  url             = "gs://${google_storage_bucket.raw_data.name}/"
+  url             = "gs://${data.google_storage_bucket.raw_data.name}/"
   credential_name = databricks_storage_credential.read_only.name
   read_only       = true
 }
@@ -155,17 +169,7 @@ Decision tree:
 
 ## Metastore owner when impersonation-created
 
-When you create the metastore via `auth_type = "google-id"` impersonation, the SA becomes the recorded owner — NOT your human user. If you then try to manage the metastore from a U2M-authenticated session, you'll hit `Permission denied: only metastore owner can perform this operation`. Two fixes:
-
-```bash
-# Option A: transfer ownership to a human / group
-databricks account metastores update <metastore-id> --json \
-  '{"metastore_info":{"owner":"account-admin@example.com"}}'
-
-# Option B: pre-create the human user as an account_admin and apply UC TF as that user
-```
-
-Option A is what you typically want — the SA created the resource as a side effect of automation; humans should own it day-2.
+When you create the metastore via `auth_type = "google-id"` impersonation, the SA becomes the recorded owner — NOT your human user. If you then try to manage the metastore from a U2M-authenticated session, you'll hit `Permission denied: only metastore owner can perform this operation`. Fix in Terraform: set `owner` on `databricks_metastore` to the account-level admin group (SA and human admins as members) and re-apply; no CLI ownership transfer.
 
 ## Explicit metastore privilege grants for the SA
 
@@ -194,26 +198,24 @@ This is one of the most common mistakes — workspace-level UC applies fail with
 The two auto-generated SAs are created in parallel. If a downstream resource references the storage credential's SA before that SA is fully written to GCP IAM, you can get a transient `permission denied` on the first `terraform apply` that resolves on a re-apply. Mitigation:
 
 ```hcl
-resource "null_resource" "wait_for_sa_propagation" {
+resource "time_sleep" "wait_for_sa_propagation" {
+  create_duration = "30s"
   triggers = {
     sc_sa  = databricks_storage_credential.this.databricks_gcp_service_account[0].email
     mda_sa = databricks_metastore_data_access.this.databricks_gcp_service_account[0].email
   }
-  provisioner "local-exec" {
-    command = "sleep 30"
-  }
 }
 ```
 
-Insert the `null_resource` between the storage credential and any `google_storage_bucket_iam_member` that references its SA. Ugly but reliable.
+Insert the `time_sleep` between the storage credential and any `google_storage_bucket_iam_member` that references its SA: set `member = "serviceAccount:${time_sleep.wait_for_sa_propagation.triggers["sc_sa"]}"` so the binding waits for the sleep (or add `depends_on`).
 
 ## GCS label-value character restrictions
 
-GCS labels reject `@` and `.`. The pattern `labels = { owner = "user@example.com" }` errors at apply with a misleading message about value format. Slug the email:
+GCS label values may contain only lowercase letters, digits, `_` and `-` (max 63 characters), so `@`, `.` and uppercase are rejected. The pattern `labels = { owner = "User@Example.com" }` errors at apply with a misleading message about value format. Slug the email:
 
 ```hcl
 locals {
-  owner_slug = replace(replace(var.customer_email, "@", "_at_"), ".", "_")
+  owner_slug = substr(replace(replace(lower(var.customer_email), "@", "_at_"), ".", "_"), 0, 63)
 }
 resource "google_storage_bucket" "x" {
   labels = { owner = local.owner_slug }
@@ -222,57 +224,11 @@ resource "google_storage_bucket" "x" {
 
 ## Lakehouse Federation to CloudSQL (PostgreSQL)
 
-GCP customers often have CloudSQL Postgres for OLTP. Lakehouse Federation lets UC query CloudSQL without ETL.
+Federating CloudSQL into UC is not part of UC setup; do it after UC is working. Pointers:
 
-Prereqs:
-- Workspace enabled for UC (this skill covers it)
-- Network connectivity from your compute to CloudSQL (VPC peering or PSC to private CloudSQL IP)
-- DBR 13.3 LTS+ and Shared or Single User access mode on the cluster running federated queries
-
-Pattern:
-
-```hcl
-# 1. Store CloudSQL credentials in a Databricks secret scope (not in TF)
-#    databricks secrets create-scope cloudsql-fed
-#    databricks secrets put-secret cloudsql-fed pg-password --string-value "<password>"
-
-# 2. Create the UC connection (account-level resource bound to workspace)
-resource "databricks_connection" "cloudsql_pg" {
-  provider        = databricks.workspace
-  name            = "${var.prefix}-cloudsql-pg"
-  connection_type = "POSTGRESQL"
-  comment         = "Lakehouse Federation to CloudSQL Postgres ${var.cloudsql_instance}"
-
-  options = {
-    host     = var.cloudsql_private_ip      # private IP via VPC peering or PSC
-    port     = "5432"
-    user     = "databricks_reader"
-    password = "{{secrets/cloudsql-fed/pg-password}}"
-  }
-}
-
-# 3. Foreign catalog mirrors the Postgres database structure into UC
-resource "databricks_catalog" "cloudsql_fed" {
-  provider     = databricks.workspace
-  name         = "${var.prefix}_cloudsql"
-  comment      = "Federated catalog over CloudSQL"
-  connection_name = databricks_connection.cloudsql_pg.name
-
-  options = {
-    database = var.cloudsql_database_name   # e.g. "ops_prod"
-  }
-}
-```
-
-After apply, you query as `${var.prefix}_cloudsql.<schema>.<table>` and UC handles the federation under the hood.
-
-**CloudSQL network connectivity gotchas:**
-- CloudSQL public IPs do NOT work for federation from a customer-VPC workspace — the workspace can't reach them without going through the public internet, which violates most compliance postures and may not be allowed by your egress firewall.
-- CloudSQL private IPs require VPC peering between the workspace VPC and the CloudSQL service-networking-managed VPC. Set up via `google_service_networking_connection` + `google_compute_global_address`. Pair with private CloudSQL configuration.
-- For cross-region or cross-org CloudSQL access, use PSC to the CloudSQL service attachment (Lakehouse Federation via NCC private endpoint to CloudSQL native PSC).
-- Pre-create the `databricks_reader` Postgres user inside CloudSQL with **only** the SELECT privileges needed for the tables federated. Audit-log the connection's queries via UC system tables.
-
-**Region check:** the CloudSQL instance must be in the same region as the workspace (or a peered/PSC-reachable region). Cross-region CloudSQL federation works but adds latency.
+- Manage it in Terraform: `databricks_connection` (`connection_type = "POSTGRESQL"`) plus a foreign `databricks_catalog` with `connection_name`. Supply the database password from a sensitive Terraform variable, stored if needed with `databricks_secret_scope` + `databricks_secret`; never put it on a command line or commit it to git. See [Lakehouse Federation for PostgreSQL](https://docs.databricks.com/gcp/en/query-federation/postgresql).
+- Compute must reach CloudSQL over a **private IP** (VPC peering via `google_service_networking_connection`, or PSC); CloudSQL public IPs are not a compliant path from a customer-VPC workspace. Serverless needs an NCC private endpoint (see `private-networking`).
+- Use a dedicated Postgres user with only the needed SELECT privileges.
 
 ## GCP Gotchas (historical, retained)
 
@@ -284,4 +240,4 @@ After apply, you query as `${var.prefix}_cloudsql.<schema>.<table>` and UC handl
 
 **Simpler than Azure/AWS.** No IAM role trust policies, no access connectors, no managed identity role assignments. The auto-generated SA pattern handles most of the complexity. The main manual step is granting GCS bucket IAM roles to the auto-generated SAs.
 
-**Account-level groups.** Same as other clouds -- create groups via SCIM API at `accounts.gcp.databricks.com/api/2.0/accounts/{id}/scim/v2/Groups`. These are visible across all workspaces via UC identity federation.
+**Account-level groups.** Same as other clouds -- create groups in Terraform with `databricks_group` on the account-level provider (`https://accounts.gcp.databricks.com`); see `identity-governance/SKILL.md`. These are visible across all workspaces via UC identity federation.
