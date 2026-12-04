@@ -141,7 +141,7 @@ After computing the matrix, pick exactly one recommendation:
 If `region_check.ok == false`: block with a region-specific message. Common
 causes: region typo (e.g. `us-east-1` instead of `us-east1` — note GCP omits
 the dash), or `compute.googleapis.com` not enabled in the project. See
-GCP.md for supported regions.
+the "Supported GCP regions" section in `GCP.md` for the supported list.
 
 ## 6. Output format Claude shows to the user
 

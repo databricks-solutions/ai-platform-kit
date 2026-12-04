@@ -53,6 +53,8 @@ Ask these questions before deploying. Use plain language — the customer may no
 
 **1. Cloud and region**
 > "Which cloud are you on (Azure / AWS / GCP) and what region should the workspace go in?"
+- Check the region is a supported Databricks region (GCP: "Supported GCP regions" in `GCP.md`; AWS/Azure: the Databricks supported-regions docs page). If not, offer the nearest supported one; write no HCL for it.
+- Ask: "Must the data stay in this region or country?" If yes, record it and rule out cross-region replication in the plan: Azure LRS/ZRS (not GRS/RA-GRS), regional GCS buckets (not multi/dual-region), no S3 cross-region replication.
 
 **2. New or existing Databricks account?**
 > "Do you already have a Databricks account, or do we need to set one up from scratch?"
@@ -67,6 +69,13 @@ Ask these questions before deploying. Use plain language — the customer may no
 - POC/evaluation → simpler setup, can use managed networking, skip some hardening
 - Production → VNet/VPC injection, proper IAM, encryption, monitoring
 
+**4a. Cost and budget** (always ask)
+> "What's the expected monthly spend or budget? Do you want compute guardrails: a cluster size cap, auto-termination, warehouse auto-stop, and cost-center tags?"
+- Record the answers as agreed requirements. Defaults if no preference: cluster policy with a `max_workers` cap and `autotermination_minutes`; warehouses with `auto_stop_mins` > 0; `custom_tags` on compute; `databricks_budget_policy` if they want usage attributed to a budget.
+- **Billing admin prerequisite:** budget policies need the account **Billing admin** role on the deployer as well as account admin, or the apply fails with `missing CreateBudgetPolicyPermission`. An account admin grants it in the account console before deployment; never via CLI/API. `databricks_access_control_rule_set` on `accounts/<account_id>/ruleSets/default` is authoritative (it replaces every grant in that rule set), so use it only if Terraform already owns that rule set.
+- **`databricks_budget` `filter` is immutable**, but the provider plans a change in place and the API rejects it (`Budget filter cannot be changed`). Agree the filter before the first apply; change it with `terraform apply -replace=databricks_budget.<name>` (recreates the budget and its alert history).
+- No budget given → record that; don't guess a figure.
+
 **Round 2: Security and networking** (ask for production; skip or use defaults for POC)
 
 **5. Network isolation level** (use plain language, not Databricks terms)
@@ -76,9 +85,13 @@ Ask these questions before deploying. Use plain language — the customer may no
 > - **Fully private**: Everything is private — web UI, API, and backend. You'll need VPN or ExpressRoute/DirectConnect to access the workspace at all.
 > - **Fully private + data exfiltration protection**: Maximum lockdown. Prevents any data from leaving through the Databricks control plane. Requires Enterprise tier.
 
+**5a. Outbound (egress) restriction**
+> "Must outbound internet access be restricted to an allowlist, for your own clusters (classic compute), for Databricks serverless compute, or both?"
+- Yes → restrict both paths (classic: firewall / egress allowlist; serverless: network policy; see `private-networking`) unless the customer explicitly picks one. Record each path (restricted / open) and the allowlist.
+
 **6. Encryption requirements**
 > "Do you need to manage your own encryption keys for data at rest? (If you're not sure, the default Databricks-managed encryption is fine for most use cases.)"
-- Yes → need Customer Managed Keys (CMK), requires Enterprise tier
+- Yes → need Customer Managed Keys (CMK), requires Enterprise tier. Ask which scope: (a) Unity Catalog storage, (b) workspace storage (DBFS root / workspace bucket), (c) compute managed disks, (d) managed services (notebooks, queries, secrets). Record each chosen item as its own requirement.
 - No / not sure → use default encryption
 
 **7. IP restrictions**
@@ -87,10 +100,19 @@ Ask these questions before deploying. Use plain language — the customer may no
 - Workspace-level (per-workspace)
 - Not needed
 
+If yes, also ask:
+> "Which network will run future Terraform changes and admin access?"
+- The deployer's temporary allow entry (`deployer_temp`) stays through verification. Afterwards it is removed from that network, or handed over as a runbook step if the deployer can't reach the workspace. Record which.
+- No back-end PrivateLink → add the classic compute NAT egress IP to the list, or clusters cannot reach the workspace. Tell the customer.
+
 **8. Compliance requirements**
 > "Are there any compliance frameworks you need to meet — like HIPAA, PCI-DSS, FedRAMP, or internal security policies? This affects which features and tier we need."
 - Yes → may need Enterprise tier, Enhanced Security and Compliance (ESC), specific network setup
 - No → standard setup
+
+**8b. Workspace hardening baseline** (propose, don't quiz)
+> "I recommend a standard hardening baseline: personal access tokens expire within 90 days; verbose audit logs on; workspace admins can't create tokens for or run jobs as other users; legacy Hive metastore access off (Unity Catalog only); query result downloads off if the data is sensitive; a cluster policy that allows only Unity Catalog-enabled clusters; the metastore owned by an admin group, not a person. Want to skip any item?"
+- Confirmed items are agreed requirements; record opt-outs with the reason. POC: apply the defaults and state them in the handover. Implementation: `workspace-config/SKILL.md` "Baseline hardening".
 
 **Round 3: Data governance** (always ask)
 
@@ -103,10 +125,10 @@ Ask these questions before deploying. Use plain language — the customer may no
 **11. Tags** (ask once)
 > "Any required tags for your cloud resources (e.g., owner, cost-center, environment)? I'll apply them to everything."
 
-**Pricing tier logic — determine automatically, don't ask directly:**
-- Need private link, CMK, IP ACLs, or compliance (ESC)? → **Enterprise** tier required (note: on Azure, the Terraform `sku` is still `"premium"` — "Enterprise" is an account-level licensing concept, not a Terraform SKU value. See AZURE.md.)
-- Otherwise → **Premium** is sufficient (still includes Unity Catalog)
-- Tell the customer: "Based on your requirements, you'll need Enterprise/Premium tier" — don't make them figure it out
+**Pricing tier — derive, then confirm with the customer:**
+- Private link, CMK, IP ACLs, or compliance (ESC) → **Enterprise**; otherwise **Premium** (includes Unity Catalog). On Azure the Terraform `sku` stays `"premium"`; Enterprise is account-level licensing (see AZURE.md).
+- Tell the customer the tier and that Enterprise is typically priced higher (exact rate: their account team), then get their confirmation and record it.
+- If the account rejects PREMIUM (some GCP accounts offer only ENTERPRISE) or creates a different tier than confirmed, stop and get the customer's decision. Never silently accept or downgrade.
 
 **Permissions pre-check — verify after intake, before deploying:**
 Once you know the cloud (read the cloud-specific file AWS.md/AZURE.md/GCP.md), verify the customer has the required permissions for their chosen deployment type. If they don't, tell them exactly what's missing before proceeding.
@@ -119,7 +141,7 @@ Once you know the cloud (read the cloud-specific file AWS.md/AZURE.md/GCP.md), v
 - Network: VNet/VPC injection + no public IP (Secure Cluster Connectivity) as the default
 - Metastore: self-managed with own storage (never rely on auto-provisioned/vending-machine metastore). Attach-existing vs dedicated: *Metastore decision* in `../unity-catalog-setup/SKILL.md`.
 - Service principals for CI/CD: create per-env if multi-environment
-- IaC: always use Terraform (recommend this as the deployment method)
+- **Terraform only.** All persistent resources and settings go through Terraform: workspaces, metastore assignments, UC catalogs, external locations and their workspace bindings, bucket and storage policies, SQL warehouses, cluster policies, secret scopes, IP access lists, and workspace settings such as `enableIpAccessLists`. Verification objects too (the `verify/` layer in `deployment-verification`). CLI and REST API calls are for reads (`list`, `get`, status checks) and for triggering verification runs. If something cannot be done in Terraform, say so in the plan, get explicit approval for the manual step, and record it in the handover so it can be imported later. The one carve-out is the "UC via SDK/API (No Terraform)" workflow in `unity-catalog-setup/SKILL.md`, only for customers who do not use Terraform, by explicit choice stated in the plan.
 - See `unity-catalog-setup` skill (especially the cloud-specific file) for detailed storage patterns, external location hygiene, and role assignments
 
 ## Security Pre-checks
@@ -209,6 +231,27 @@ Run `terraform apply` only after the customer confirms the plan. Monitor for err
 
 ### Step 6: Show results and configure CLI access
 
+**Pre-handover requirements check (MANDATORY before you report "done").** List every requirement the customer stated or approved during intake and planning. Fill in this table for each, add a Status column (MET / NOT MET with the reason), and include it in the handover. Verify by API/CLI read-back or a test.
+
+| # | Requirement (as agreed) | Deployed resource / setting | Verified how |
+|---|---|---|---|
+| 1 | Network (Q5): VNet/VPC injection, SCC, PL/PSC, public access on/off | `databricks_mws_networks`, VPC endpoints / PSC, `public_access_enabled` on private access settings (set explicitly: AWS default false, GCP default true) | Read back workspace, network and private access settings |
+| 2 | IP access list (Q7) | `databricks_ip_access_list` + `enableIpAccessLists = "true"` | List entries; enforcement on; NAT egress IP present if no back-end PrivateLink. `deployer_temp` is kept through verification; after it, record it removed, or NOT DONE with the runbook step |
+| 3 | Egress restriction (Q5a, per path) | Classic: egress allowlist; serverless: network policy | Per restricted path: an allowlisted destination works, another is blocked |
+| 4 | CMK (Q6, one line per scope item) | `databricks_mws_customer_managed_keys` (`use_cases`), UC storage encryption | Read back the key on each chosen item |
+| 5 | Compliance profile (Q8) | `enhanced_security_compliance` | Read back compliance settings |
+| 6 | Audit log delivery | `databricks_mws_log_delivery` | Read back config; a log file lands |
+| 7 | Grants model | `databricks_grants` to account groups; human admins granted | Read back grants; a human-admin member sees the catalog |
+| 8 | Identity access | `databricks_mws_permission_assignment` + `databricks_entitlements` (see `identity-governance`) | Member / SP call succeeds without 403 |
+| 9 | Region / residency (Q1) | Workspace region, storage replication | Supported region; matches residency |
+| 10 | Pricing tier | `pricing_tier` | API value matches the confirmed tier |
+| 11 | Cost guardrails and tags (Q4a, Q11) | Cluster policy, `auto_stop_mins`, `databricks_budget_policy`, `custom_tags` / provider default tags | Read back policies, warehouses, and tags on the workspace and sample resources |
+| 12 | Hardening baseline (Q8b, one line per item) | `workspace-config` "Baseline hardening" resources, metastore `owner` | Read back each setting; opt-outs listed with reason |
+
+Rules:
+- **Never drop an agreed requirement.** If it can't be deployed, it is NOT MET. A "not applicable" row says why.
+- **Tell the customer every NOT MET row** with the reason and ask: fix now, accept the gap in writing, or defer. Don't call the workspace complete without their decision.
+
 Display prominently:
 - **Workspace URL** (the most important output)
 - Workspace ID
@@ -238,7 +281,7 @@ For AWS, use `token` or `oauth-m2m` auth. For GCP, use `google-credentials`. Che
 
 **Do NOT skip this step. Always run verification after a successful deploy.** It creates real resources, so present the verify-* plan and get approval first (see the approval gate in `deployment-verification/SKILL.md`). "Do not skip" means you must run verification -- not that you skip that approval.
 
-Run the verification workflow below: create 3 test notebooks, launch them in parallel, report results. This confirms that the workspace, UC, storage, and compute are all working end-to-end. A deployment is not complete until verification passes.
+Run the verification in `deployment-verification/SKILL.md` (see "Verification Workflow" below). This confirms that the workspace, UC, storage, and compute are all working end-to-end. A deployment is not complete until verification passes.
 
 ## Reference Sources
 
@@ -262,7 +305,7 @@ Run the verification workflow below: create 3 test notebooks, launch them in par
 5. When combining features from multiple templates (e.g., the field-repo VNet-injection scenario + CMK from SRA), pull the specific resource blocks and merge them
 6. Bake in gotchas from the cloud-specific files (AZURE.md, AWS.md, GCP.md)
 
-**Why this is mandatory:** These repos contain production-tested patterns that handle edge cases (CMK DES access policies, NSG delegation, two-phase deploys, conditional firewall routing) that are easy to miss when writing from scratch. In stress testing, agents that skipped template fetching had a 3x higher failure rate than those that started from templates.
+**Why this is mandatory:** These repos contain production-tested patterns that handle edge cases (CMK DES access policies, NSG delegation, two-phase deploys, conditional firewall routing) that are easy to miss when writing from scratch.
 
 Do NOT write Terraform from memory. Always start from reference code.
 
@@ -370,37 +413,7 @@ Use these when the customer needs Enterprise features (CMK, Private Link, ESC, c
 
 **This is MANDATORY after every deployment. Do not skip.** Present the verification resource plan and get approval first (see the approval gate in `deployment-verification/SKILL.md`) — "mandatory" means you must run verification, not that you skip that approval.
 
-Create 3 test notebooks via the Databricks REST API and launch them as parallel one-time job runs:
-
-**Test 1: Classic cluster** (num_workers=1)
-- Write and read a Unity Catalog table
-- Compute: new_cluster with num_workers=1, latest LTS runtime, data_security_mode="USER_ISOLATION" (or "SINGLE_USER")
-- CRITICAL: data_security_mode is REQUIRED for classic clusters to access Unity Catalog. Without it, the cluster starts but all UC queries fail with `[UC_NOT_ENABLED]`.
-- **AWS:** Some node types (m5.large, etc.) require `ebs_volume_count >= 1`. Include EBS config in the cluster spec.
-- **Note:** First classic cluster on a brand-new workspace may take 10-15 min to start (JVM warmup + UC metadata resolution). If it hangs >30 min with USER_ISOLATION, cancel and retry with SINGLE_USER — this is a known transient issue on fresh workspaces.
-
-**Test 2: SQL warehouse** (PRO)
-- Write and read a Unity Catalog table
-- Compute: create or use existing SQL warehouse, PRO type
-- **Alternative:** Use the Statement Execution API (`POST /api/2.0/sql/statements`) directly against a running warehouse. Faster and avoids notebook creation overhead.
-
-**Test 3: Serverless notebook**
-- Write and read a Unity Catalog table
-- Compute: serverless
-- **AWS:** Serverless job submission requires the multi-task `tasks` array format with `environment_key`, not the single-task format.
-
-Each test notebook does:
-```sql
-CREATE TABLE `<catalog>`.`<schema>`.platform_kit_test (id INT, msg STRING);
-INSERT INTO `<catalog>`.`<schema>`.platform_kit_test VALUES (1, 'provisioning verified');
-SELECT * FROM `<catalog>`.`<schema>`.platform_kit_test;
--- assert row count = 1
-DROP TABLE `<catalog>`.`<schema>`.platform_kit_test;
--- NOTE: backtick quoting handles catalog/schema names with hyphens.
--- Best practice: use underscores in names to avoid quoting issues entirely.
-```
-
-Submit all 3 as one-time job runs (`POST /api/2.1/jobs/runs/submit`), poll for completion, and report pass/fail per compute type. If a test fails, include the error message for diagnosis.
+Follow `deployment-verification/SKILL.md`. It defines the three paths, the `verify/` Terraform layer that holds every verify object, the pass criteria, skips (`SKIPPED-WITH-REASON`, reported as "verified with skips"), and the mandatory cleanup. Do not create test notebooks, jobs, clusters, or warehouses through ad-hoc CLI or REST calls.
 
 ## Error Handling
 
@@ -421,7 +434,9 @@ Submit all 3 as one-time job runs (`POST /api/2.1/jobs/runs/submit`), poll for c
 | `Failed storage configuration validation checks: Access Denied` (AWS) | S3 bucket missing policy for Databricks E2 account | Add bucket policy granting `arn:aws:iam::414351767826:root` S3 access + set `BucketOwnerPreferred` |
 | `Authentication failed` on workspace token creation (AWS) | U2M auth cannot create PATs via MWS API | Remove `token {}` block, use profile-based workspace auth |
 | `invalid_client` on Databricks OAuth (AWS) | SP secret obfuscated (`dose` prefix) or expired | Use U2M auth (`databricks auth login`) or original non-obfuscated SP secret |
-| `APIs not available` on permission assignment (AWS) | Identity federation enabled on workspace | Remove `databricks_mws_permission_assignment` — groups auto-sync |
+| `Permission assignment APIs are not available for this workspace` | `databricks_mws_permission_assignment` ran before the metastore assignment | Add `depends_on = [databricks_metastore_assignment.this]` and re-apply; keep the resource (see `identity-governance`) |
+| `missing CreateBudgetPolicyPermission` on `databricks_budget_policy` | Deployer lacks Billing admin | See intake Q4a |
+| `Budget filter cannot be changed` on apply | `filter` is immutable | See intake Q4a (`-replace`, after the customer agrees to recreate the budget) |
 | Terraform state lock (`Error acquiring the state lock`) | Concurrent terraform process or stale lock | Wait for other process, or delete `.terraform.tfstate.lock.info` if stale |
 
 ## Cross-links

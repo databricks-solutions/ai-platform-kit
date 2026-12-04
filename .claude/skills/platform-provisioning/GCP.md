@@ -49,6 +49,12 @@ Fetch from these at runtime for GCP Terraform patterns, in this order:
 2. **`https://github.com/databricks/terraform-databricks-sra`** — GCP section for enterprise hardening (CMEK, log delivery, exfil protection). Use when the field repo doesn't cover the security requirement.
 3. **`https://github.com/databricks/terraform-databricks-examples`** — broader GCP examples catalog. **Updates more slowly — verify provider versions and commit log before relying on it.** Note: check examples for GKE-era fields (`pod_ip_range_name`, `service_ip_range_name`, `gke_config`) and drop them; add the `db-<subnet>-ingress` firewall rule if missing.
 
+## Supported GCP regions
+
+Not every GCP region is a Databricks region; check before you write HCL. Supported (source: `https://docs.databricks.com/gcp/en/resources/supported-regions`, re-check if stale): `asia-northeast1` (Tokyo), `asia-south1` (Mumbai), `asia-southeast1` (Singapore), `australia-southeast1` (Sydney), `europe-west1` (Belgium), `europe-west2` (London), `europe-west3` (Frankfurt), `me-central2` (Dammam), `northamerica-northeast1` (Montréal), `southamerica-east1` (São Paulo), `us-central1` (Iowa), `us-east1` (South Carolina), `us-east4` (Virginia), `us-west1` (Oregon), `us-west4` (Nevada).
+
+**Not supported: `europe-west4` (Netherlands).** For EU residency offer `europe-west3`, `europe-west1` or `europe-west2` and confirm which meets the customer's rules. Some features and GPU types exist only in a subset of regions; check before relying on them.
+
 Provider + product docs:
 
 - `https://github.com/databricks/terraform-provider-databricks/blob/main/docs/guides/gcp-workspace.md`
