@@ -132,7 +132,7 @@ resource "databricks_catalog" "dev" {
 
 **Databricks lowercases all names.** Storage credentials, catalogs, external locations, schemas -- all get lowercased by the API. Always use `lower()` in Terraform for any name that might contain uppercase characters. Without this, Terraform reports "Provider produced inconsistent final plan" on every apply.
 
-**Catalog `isolation_mode` cannot be set during creation.** The API returns `INVALID_PARAMETER_VALUE` if you set `isolation_mode` in the create call. Create the catalog first, then PATCH it to `ISOLATED`, then immediately add the workspace binding. In Terraform, use a `null_resource` with `local-exec` or the REST API directly for the two-step flow.
+**Catalog `isolation_mode`: set it on `databricks_catalog`, bind with `databricks_workspace_binding`.** The raw create API returns `INVALID_PARAMETER_VALUE` if `isolation_mode` is in the create call, but the Terraform provider handles the create-then-update for you: set `isolation_mode = "ISOLATED"` on `databricks_catalog` (this also binds the workspace it was created from) and add a `databricks_workspace_binding` per additional workspace, as shown in `SKILL.md` (Opinionated Defaults → Workspace binding). Do not use `null_resource`/`local-exec` or REST PATCH calls for this.
 
 **Two-phase deploy for private link + UC.** Terraform provider config blocks cannot reference resource attributes for `host`. If the workspace URL comes from a `databricks_mws_workspace` resource, the workspace provider cannot be initialized in the same apply. Deploy workspaces first, then set URLs in tfvars and re-apply.
 
@@ -147,11 +147,11 @@ locals {
 ```
 Use `lower()` on top of that if the prefix might have uppercase. Do NOT cargo-cult lowercase from the rest of this file without also handling the underscore rewrite — `lower("acme_prod")` is still `acme_prod` and Azure rejects it.
 
-**`storage_account_name` is deprecated on `azurerm_storage_container` (AzureRM 4.x).** Use `storage_account_id` instead. Old:
+**`storage_account_name` on `azurerm_storage_container` fails on AzureRM 4.x (`Unsupported argument`).** Use `storage_account_id` instead. Old:
 ```hcl
 resource "azurerm_storage_container" "uc" {
   name                  = "uc-metastore"
-  storage_account_name  = azurerm_storage_account.uc.name   # DEPRECATED on 4.x
+  storage_account_name  = azurerm_storage_account.uc.name   # rejected on 4.x
   container_access_type = "private"
 }
 ```
@@ -170,10 +170,12 @@ Old form throws `Error: Unsupported argument` on AzureRM provider >= 4.0. Pin pr
 
 **Tenant mismatch.** Always set `azure_tenant_id` on ALL Databricks provider blocks. Without it, the provider fetches the management token from the user's home tenant, not the Databricks account tenant, causing `IncorrectClaimException` errors.
 
-**Metastore ownership transfer.** If a service principal creates the metastore, the SP owns it and human admins cannot create catalogs. Transfer ownership via:
-```bash
-TOKEN=$(az account get-access-token --resource "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d" --query accessToken -o tsv)
-curl -X PATCH "https://{workspace_url}/api/2.1/unity-catalog/metastores/{metastore_id}" \
-  -H "Authorization: Bearer $TOKEN" \
-  -d '{"owner": "admin@company.com"}'
+**Metastore ownership transfer.** If a service principal creates the metastore, the SP owns it and human admins cannot create catalogs. Set the owner in Terraform with the `owner` argument, so the change is in the reviewed plan and stays in state:
+```hcl
+resource "databricks_metastore" "this" {
+  provider = databricks.accounts
+  # ...
+  owner    = var.metastore_admin_group   # account-level group, e.g. "platform-admins"
+}
 ```
+The same `owner` argument exists on `databricks_catalog`, `databricks_external_location` and `databricks_storage_credential`. Do not transfer ownership with a raw REST `PATCH`.

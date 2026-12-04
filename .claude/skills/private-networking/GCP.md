@@ -189,7 +189,7 @@ PSC and customer-managed VPC features require the **ENTERPRISE** plan. PREMIUM w
 
 ### PSC-backend-only + Unity Catalog + classic compute is structurally broken
 
-If you deploy back-end PSC (compute → control plane private) without front-end PSC (users → webapp private), and try to use **classic** clusters with Unity Catalog, the UC API calls from classic compute return `403 Unauthorized network access to workspace`. The same UC objects work fine from serverless. Marisol reproduced this in R3-2026-05-11 across cluster restarts and PAS-level changes.
+If you deploy back-end PSC (compute → control plane private) without front-end PSC (users → webapp private), and try to use **classic** clusters with Unity Catalog, the UC API calls from classic compute return `403 Unauthorized network access to workspace`. The same UC objects work fine from serverless. It reproduces across cluster restarts and PAS-level changes.
 
 Mitigation options:
 - **Serverless-only workflows** if PSC-backend is required

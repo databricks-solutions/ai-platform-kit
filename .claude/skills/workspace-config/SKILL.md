@@ -128,7 +128,7 @@ Error: workspace name "<name>" is currently BANNED — try again later or pick a
 - **GCP and AWS:** consistent ~1hr delay
 - **Azure:** the workspace resource name is managed by Azure, but the Databricks-side display name follows the same rule
 
-Two mitigation patterns for stress-test / dev-loop scenarios where destroy/recreate is common:
+Two mitigation patterns for dev-loop scenarios where destroy/recreate is common:
 1. Append a short random suffix to the workspace name: `${var.prefix}-ws-${random_id.suffix.hex}`
 2. Use a date-suffixed name: `${var.prefix}-ws-$(date +%Y%m%d-%H%M)`
 
