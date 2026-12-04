@@ -238,6 +238,166 @@ resource "databricks_mws_private_access_settings" "pas" {
 
 This trade-off is real: you cannot have "no public access at creation" AND "UC bootstrapped from outside the VPC" simultaneously. Either bootstrap from inside the VPC (bastion / IAP) or accept the 2-phase pattern.
 
+## Classic compute egress (VPC firewall deny-by-default)
+
+A `0.0.0.0/0` route to `default-internet-gateway` plus Cloud NAT is open egress, and GCP allows all egress by default. A serverless network policy does not change that. Use the Databricks deny-by-default pattern: allows at priority 1000 (custom allows 1000-1099), one EGRESS deny-all at 1100. Never give the deny a priority number of 1099 or lower: lower numbers are evaluated first, so it would block the allows.
+
+Allows, all EGRESS from the workspace subnet:
+- **Intra-subnet** -- all protocols to the workspace subnet CIDR (plus the matching INGRESS rule, usually already in place from provisioning).
+- **Google APIs** -- `199.36.153.4/30` (restricted.googleapis.com, all protocols) and `34.126.0.0/18` (tcp:443), with static routes for both via `default-internet-gateway`, and a Cloud DNS private zone for `googleapis.com` (`restricted.googleapis.com` A records `199.36.153.4`-`.7`, `*.googleapis.com` CNAME to it). Use `199.36.153.8/30` (private.googleapis.com) instead only if the customer needs APIs outside VPC Service Controls.
+- **Databricks control plane** -- tcp:443 and tcp:8443-8451. With back-end PSC, target the PSC endpoint subnet. Without PSC, target the regional web app and SCC relay IPs from the IP/domain-by-region page.
+- **Legacy Hive metastore** -- tcp:3306 to the regional metastore IP, only if HMS is used.
+- **Health-check ranges** (`35.191.0.0/16`, `130.211.0.0/22`) are INGRESS rules, needed only if a Google load balancer fronts something in this VPC. They are not part of the egress allowlist.
+
+```hcl
+locals {
+  dbx_ports = ["443", "8443-8451"]
+}
+
+resource "google_compute_firewall" "egress_google_apis" {
+  name               = "${var.prefix}-egress-google-apis"
+  network            = google_compute_network.workspace.id
+  direction          = "EGRESS"
+  priority           = 1000
+  destination_ranges = ["199.36.153.4/30"]
+  allow { protocol = "all" }
+}
+
+resource "google_compute_firewall" "egress_google_apis_443" {
+  name               = "${var.prefix}-egress-google-apis-443"
+  network            = google_compute_network.workspace.id
+  direction          = "EGRESS"
+  priority           = 1000
+  destination_ranges = ["34.126.0.0/18"]
+  allow {
+    protocol = "tcp"
+    ports    = ["443"]
+  }
+}
+
+resource "google_compute_firewall" "egress_databricks" {
+  name               = "${var.prefix}-egress-databricks"
+  network            = google_compute_network.workspace.id
+  direction          = "EGRESS"
+  priority           = 1000
+  destination_ranges = var.databricks_cp_ranges   # PSC endpoint subnet, or regional web app + SCC relay IPs
+  allow {
+    protocol = "tcp"
+    ports    = local.dbx_ports
+  }
+}
+
+resource "google_compute_firewall" "egress_intra_subnet" {
+  name               = "${var.prefix}-egress-intra-subnet"
+  network            = google_compute_network.workspace.id
+  direction          = "EGRESS"
+  priority           = 1000
+  destination_ranges = [google_compute_subnetwork.workspace.ip_cidr_range]
+  allow { protocol = "all" }
+}
+
+resource "google_compute_firewall" "deny_egress" {
+  name               = "${var.prefix}-deny-egress"
+  network            = google_compute_network.workspace.id
+  direction          = "EGRESS"
+  priority           = 1100
+  destination_ranges = ["0.0.0.0/0"]
+  deny { protocol = "all" }
+}
+
+resource "google_compute_route" "restricted_apis" {
+  name             = "${var.prefix}-restricted-apis"
+  network          = google_compute_network.workspace.id
+  dest_range       = "199.36.153.4/30"
+  next_hop_gateway = "default-internet-gateway"
+  priority         = 1000
+}
+
+resource "google_compute_route" "google_apis_443" {
+  name             = "${var.prefix}-google-apis-443"
+  network          = google_compute_network.workspace.id
+  dest_range       = "34.126.0.0/18"
+  next_hop_gateway = "default-internet-gateway"
+  priority         = 1000
+}
+```
+
+- **Alternative when PSC + Private Google Access cover everything:** remove the `0.0.0.0/0` default route and the Cloud NAT instead (keep the two API routes above). Same approval gate. This also blocks PyPI, Maven, and other public repos, so confirm the customer mirrors them first.
+- Keep Cloud NAT only if the customer needs named internet allows. Then add them as explicit EGRESS allows at 1000-1099 (firewall rules are IP-based; FQDN objects need Cloud NGFW).
+- Apply allows first, deny last. Verify on both planes (SKILL.md, "Classic compute egress").
+
+Docs: https://docs.databricks.com/gcp/en/security/network/classic/firewall, https://docs.databricks.com/gcp/en/resources/ip-domain-region
+
+## Network logging default
+
+Enable VPC flow logs on the workspace subnet (stress tests found `log_config` off on most trials). Add the block to the existing `google_compute_subnetwork`:
+
+```hcl
+resource "google_compute_subnetwork" "workspace" {
+  # ... existing name, network, region, ip_cidr_range, private_ip_google_access ...
+
+  log_config {
+    aggregation_interval = "INTERVAL_5_SEC"
+    flow_sampling        = 0.5
+    metadata             = "INCLUDE_ALL_METADATA"
+  }
+}
+```
+
+Sampling and interval drive Cloud Logging cost. Agree them with the customer; `flow_sampling = 1.0` for audit-heavy environments.
+
+## Serverless egress control on GCP (network policy)
+
+Verified: the `databricks_account_network_policy` resource and its `restriction_mode` / `policy_enforcement` fields are in the provider reference (see SKILL.md). Account-level provider alias: `databricks.mws` in this kit's convention.
+
+**Storage destinations for GCS take only two fields.** Verified in stress testing: `bucket_name` and `storage_destination_type`. Setting `region` fails with `Invalid fields for GOOGLE_CLOUD_STORAGE: region. Only bucket_name, storage_destination_type are allowed.` The provider schema lists `region` as a generic optional field, so do not copy AWS-style blocks into GCP code.
+
+```hcl
+resource "databricks_account_network_policy" "gcp_egress" {
+  provider          = databricks.mws
+  network_policy_id = "${var.prefix}-egress"
+
+  egress = {
+    network_access = {
+      restriction_mode = "RESTRICTED_ACCESS"
+
+      allowed_internet_destinations = [
+        {
+          destination               = "pypi.org"
+          internet_destination_type = "DNS_NAME"
+        }
+      ]
+
+      allowed_storage_destinations = [
+        {
+          storage_destination_type = "GOOGLE_CLOUD_STORAGE"
+          bucket_name              = var.allowed_gcs_bucket
+        }
+      ]
+
+      # Start in DRY_RUN. Switch to ENFORCED only after the customer approves the DRY_RUN_DENIAL review.
+      policy_enforcement = {
+        enforcement_mode = "DRY_RUN"
+      }
+    }
+  }
+}
+```
+
+Notes:
+- The block has no `account_id` argument. The provider reference lists only `network_policy_id`, `egress`, `ingress`, and `ingress_dry_run`, and exports `account_id`. The account-level provider supplies the account.
+- The `pypi.org` destination is only an example. Replace it with the customer's real destinations.
+- Bind the policy with `databricks_workspace_network_option` (`workspace_id`, `network_policy_id`). That resource is update-only and account-level.
+
+## NCC on GCP (private endpoint rules via PSC)
+
+**Status: not verified in this pass.**
+
+- Databricks docs for GCP describe NCCs as account-level regional constructs. Adding a private endpoint rule creates a Private Service Connect endpoint that connects to a customer-managed service attachment.
+- The provider reference for `databricks_mws_network_connectivity_config` and `databricks_mws_ncc_private_endpoint_rule` documents only AWS and Azure fields. **Do not write GCP HCL from memory.** Confirm the arguments against the provider version pinned for the deployment first. Otherwise, create the NCC and rules in the account console and record the result.
+- Where an NCC exists, the same binding applies: `databricks_mws_ncc_binding` (`network_connectivity_config_id`, `workspace_id`).
+- Per-region limit: a shared account hit `Too many Network Connectivity Configs ... in region` (seen in stress testing). Count existing NCCs in the target region before creating one. Reuse where possible, and delete only the NCCs this workflow created.
+
 ## Cross-references
 
 - [`SKILL.md`](SKILL.md) — when to use private networking at all, NCC for serverless egress

@@ -107,6 +107,66 @@ Common settings:
 
 Get a setting to see its current value. Set a setting to change it. Some settings require workspace restart to take effect.
 
+## Audit logs and system tables
+
+Pick the destination before writing any Terraform. Audit logging is a day-2 remote mutation, so put it in the approval plan.
+
+| Destination | How | Cloud |
+|---|---|---|
+| **`system.access.audit` system table** | Query the table. No Terraform delivery resource. Databricks docs mark it **Public Preview**. Queries from dedicated-access compute need Databricks Runtime 15.4 LTS or above, and the workspace must have serverless compute enabled. | All |
+| **Account log delivery** (`databricks_mws_log_delivery`) | Delivers to a customer bucket. Shape differs by cloud (below). | AWS verified. GCP does not work through Terraform today (see below). |
+| **Diagnostic settings** | Azure Monitor diagnostic settings on the workspace. | Azure (see below) |
+
+**Offer the system table as the alternative** whenever log delivery is blocked or unverified for the cloud. On GCP, `system.access.audit` is the recommendation only when system schemas can be enabled. If enabling fails with the "Global UC is disabled" error below, there is no system-table path either: escalate to Databricks and record audit logging as NOT MET in the handover.
+
+### `databricks_mws_log_delivery` (AWS)
+
+Verified against the provider reference. The resource requires an account-level provider.
+
+- `log_type` (required): `BILLABLE_USAGE` (use `output_format = "CSV"`) or `AUDIT_LOGS` (use `output_format = "JSON"`).
+- `credentials_id` (required): an IAM role credential from `databricks_mws_credentials`. The provider page describes this as an AWS IAM role.
+- `storage_configuration_id` (required): from `databricks_mws_storage_configurations`, a bucket configured for delivery. The bucket policy the page describes must be in place first.
+- `delivery_path_prefix`: no leading or trailing slash.
+- `workspace_ids_filter`: omit it to apply the configuration to all workspaces, including future ones.
+- `status`: `ENABLED` or `DISABLED`. This is the only field you can update.
+
+```hcl
+resource "databricks_mws_log_delivery" "audit_logs" {
+  account_id               = var.databricks_account_id
+  credentials_id           = databricks_mws_credentials.log_writer.credentials_id
+  storage_configuration_id = databricks_mws_storage_configurations.log_bucket.storage_configuration_id
+  delivery_path_prefix     = "audit-logs"
+  config_name              = "Audit Logs"
+  log_type                 = "AUDIT_LOGS"
+  output_format            = "JSON"
+}
+```
+
+Limits that bite stress-test re-runs:
+
+- **You cannot delete a log delivery configuration.** You can only set `status = "DISABLED"`.
+- **Max two enabled account-level configurations**, and max two enabled per workspace. Re-enabling a disabled configuration fails if it would exceed these limits. Disable the old one before you create a replacement.
+- **Import is not supported** per the provider docs. Plan around that.
+
+### `databricks_mws_log_delivery` (GCP)
+
+Not usable through Terraform today. The provider page covers only AWS and describes only an AWS IAM role credential. Stress testing on GCP failed with `Invalid CredentialsId` because the provider sends an empty `credentials_id`. Do not work around this with an account API call or `terraform import` (see [`../platform-provisioning/gcp-3-gotchas.md`](../platform-provisioning/gcp-3-gotchas.md)). Use `system.access.audit` if system schemas can be enabled; otherwise escalate to Databricks and record audit log delivery as NOT MET.
+
+### Azure diagnostic settings
+
+Verified from the Azure Databricks audit log doc:
+
+- Diagnostic-settings delivery **requires the Premium plan** (the doc says so).
+- Diagnostic logs **do not include account-level events**.
+- Some services are unavailable through diagnostic settings. For those, the doc says to enable the audit log system table.
+- Azure Databricks keeps its own copy of audit logs for up to one year.
+
+Terraform for the diagnostic setting itself is not verified in this pass. The category names are also unverified, so pick them in the portal from the Microsoft doc list (learn.microsoft.com/azure/databricks/admin/account-settings/audit-logs).
+
+### Global UC error when enabling system schemas
+
+Stress testing on GCP failed with `cannot create system schema: Global UC is disabled for EnableSystemSchema`. **The cause is not documented in the pages checked here.** Do not assume a fix. This error also blocks the `system.access.audit` path, so escalate to Databricks and record audit logging as NOT MET in the handover. Do not substitute a log delivery workaround.
+
 ## Destroying infrastructure
 
 Tear down Terraform-managed infrastructure.

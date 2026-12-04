@@ -72,6 +72,110 @@ Use Network Connectivity Configuration when serverless SQL warehouses need to re
 
 7. **Create a UC Connection and Foreign Catalog.** Set the connection host to the NCC PE domain. Run a test query to verify connectivity end-to-end.
 
+### NCC to S3 and to a VPC endpoint service (Terraform)
+
+Verified against the provider reference for `databricks_mws_ncc_private_endpoint_rule` (AWS arguments only):
+
+- `endpoint_service` (required for AWS, forces new on change): the full service name, for example `com.amazonaws.us-east-1.s3` for S3 or `com.amazonaws.vpce.<region>.vpce-svc-xxx` for a customer endpoint service.
+- `resource_names`: S3 bucket names. Used only for S3 endpoints. Conflicts with `domain_names`.
+- `domain_names`: target FQDNs for a VPC endpoint service. Conflicts with `resource_names`.
+- `enabled`: activation status for S3 endpoints. Updatable after creation.
+
+```hcl
+resource "databricks_mws_network_connectivity_config" "ncc" {
+  provider = databricks.mws
+  name     = "ncc-${var.prefix}"            # 3-30 chars, [0-9a-zA-Z-_]
+  region   = var.region
+}
+
+# Serverless -> S3 bucket (no customer endpoint service needed)
+resource "databricks_mws_ncc_private_endpoint_rule" "s3" {
+  provider                       = databricks.mws
+  network_connectivity_config_id = databricks_mws_network_connectivity_config.ncc.network_connectivity_config_id
+  endpoint_service               = "com.amazonaws.${var.region}.s3"
+  resource_names                 = [aws_s3_bucket.catalog.bucket]
+}
+
+resource "databricks_mws_ncc_binding" "ncc" {
+  provider                       = databricks.mws
+  network_connectivity_config_id = databricks_mws_network_connectivity_config.ncc.network_connectivity_config_id
+  workspace_id                   = var.workspace_id
+}
+```
+
+- **Approval and state.** After apply, check `connection_state`. A rule that shows `PENDING` needs approval on the target side before it works. The provider docs do not say whether an S3 rule needs manual approval, so **verify this on the account before you write a runbook around it**. For a customer VPC endpoint service, the step is the acceptance on the endpoint service, which is covered in step 5 above.
+- **Customer endpoint service.** For the NLB pattern above, `endpoint_service` is the service name and `domain_names` lists the FQDNs. Both are verified against the provider reference.
+- **S3 egress policy fields.** Storage destinations for AWS use `storage_destination_type = "AWS_S3"`, `bucket_name`, and `region`. The provider example uses that shape. Check it on a DRY_RUN policy first.
+
+### Serverless egress control on AWS (network policy)
+
+Verified shape from the provider's `databricks_account_network_policy` example. Start in `DRY_RUN`, and move to `ENFORCED` only after the customer approves. Bind the policy with `databricks_workspace_network_option` (`workspace_id`, `network_policy_id`), which is account-level and update-only.
+
+```hcl
+resource "databricks_account_network_policy" "aws_egress" {
+  provider          = databricks.mws
+  network_policy_id = "${var.prefix}-egress"
+
+  egress = {
+    network_access = {
+      restriction_mode = "RESTRICTED_ACCESS"
+
+      allowed_internet_destinations = [
+        {
+          destination               = "example.com"
+          internet_destination_type = "DNS_NAME"
+        }
+      ]
+
+      allowed_storage_destinations = [
+        {
+          storage_destination_type = "AWS_S3"
+          bucket_name              = aws_s3_bucket.catalog.bucket
+          region                   = var.region
+        }
+      ]
+
+      policy_enforcement = {
+        enforcement_mode = "DRY_RUN"
+      }
+    }
+  }
+}
+
+resource "databricks_workspace_network_option" "this" {
+  provider          = databricks.mws
+  workspace_id      = databricks_mws_workspaces.this.workspace_id
+  network_policy_id = databricks_account_network_policy.aws_egress.network_policy_id
+}
+```
+
+`databricks_workspace_network_option` is update-only in the provider docs. Terraform's first apply moves an existing workspace onto the policy; plan it as an update, not a create. The provider also supports importing it (Terraform 1.5+, `id` = `workspace_id`).
+
+## Classic compute egress (firewall or proxy, not a bare NAT)
+
+A NAT gateway route (`0.0.0.0/0` to NAT) is open egress, and the default workspace SG allows TCP 443 to `0.0.0.0/0`. A serverless network policy does not change that. To restrict classic egress, follow the Databricks data exfiltration protection pattern:
+
+- **Route `0.0.0.0/0` from the workspace subnets to a firewall or proxy** (AWS Network Firewall, or a third-party appliance behind Gateway Load Balancer), not straight to the NAT. Allowlist by domain name: the Databricks control plane, SCC relay, and regional endpoints from the IP/domain-by-region page, plus approved repos (PyPI, Maven) if the customer needs them.
+- **AWS service traffic through VPC endpoints:** S3 gateway endpoint, STS and Kinesis interface endpoints, with endpoint policies scoped to the customer's buckets and roles. With back-end PrivateLink, control plane and relay traffic also stay off the firewall.
+- **SG egress limited to the documented ports:** all TCP/UDP within the workspace SG, and TCP 443, 3306 (legacy HMS only), 6666 (PrivateLink only), 8443-8451, plus 53 only with custom DNS, 2443 only with the compliance security profile, 5432 only with Lakebase. Do not open other ports. The firewall, not the SG, enforces destinations.
+- Same approval gate and order: firewall rules first, then the route change. Verify on both planes (SKILL.md, "Classic compute egress").
+
+Docs: https://docs.databricks.com/aws/en/security/network/classic/customer-managed-vpc (security groups, "Configure a firewall and outbound access"), https://docs.databricks.com/aws/en/security/network/data-exfiltration-protection/architecture
+
+## Network logging default
+
+Enable VPC flow logs on the workspace VPC (stress tests found no `aws_flow_log` on most trials). S3 is the cheap default; use CloudWatch (`log_destination_type = "cloud-watch-logs"` plus `iam_role_arn`) if the customer alerts on it there.
+
+```hcl
+resource "aws_flow_log" "workspace_vpc" {
+  vpc_id                   = aws_vpc.workspace.id
+  traffic_type             = "ALL"                         # REJECT-only if cost matters
+  log_destination_type     = "s3"
+  log_destination          = aws_s3_bucket.flow_logs.arn   # dedicated bucket, not the workspace root bucket
+  max_aggregation_interval = 60
+}
+```
+
 ## AWS networking gotchas
 
 - **`private_dns_enabled = true` is mandatory on both VPC endpoints.** Without it, cluster nodes resolve the control plane to public IPs, traffic exits the VPC, and clusters fail to start or experience intermittent connectivity issues.
