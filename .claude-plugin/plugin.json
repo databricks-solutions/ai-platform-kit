@@ -1,6 +1,6 @@
 {
   "name": "ai-platform-kit",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Databricks platform engineering toolkit — provision workspaces, configure Unity Catalog, manage identity and governance, set up networking across Azure, AWS, and GCP.",
   "author": {
     "name": "Databricks Solutions"
@@ -18,5 +18,6 @@
     "gcp",
     "external"
   ],
-  "skills": "./.claude/skills/"
+  "skills": "./.claude/skills/",
+  "hooks": "./hooks/hooks.json"
 }
