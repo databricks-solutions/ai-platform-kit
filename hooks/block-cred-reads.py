@@ -62,6 +62,12 @@ def main() -> None:
         target = tool_input.get("file_path", "")
     elif tool == "Bash":
         target = tool_input.get("command", "")
+    elif tool == "Grep":
+        # Grep prints file contents (output_mode "content"). Check the search path, and
+        # path joined with the glob filter (e.g. path "~/.aws" + glob "credentials").
+        path = str(tool_input.get("path") or "")
+        glob = str(tool_input.get("glob") or "")
+        target = "\n".join([path, glob, f"{path.rstrip('/')}/{glob}" if glob else ""])
     else:
         sys.exit(0)
 
