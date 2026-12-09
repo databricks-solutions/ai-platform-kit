@@ -15,12 +15,12 @@ These are the kit's design goals and the controls that support them. They are be
 
 | Threat | Mitigation |
 |---|---|
-| Kit reads credentials from disk | Skills are written to never read `~/.databrickscfg`, `~/.aws/credentials`, etc. For a hard block, run the agent in a gated approval/sandbox mode. |
+| Kit reads credentials from disk | Skills are written to never read `~/.databrickscfg`, `~/.aws/credentials`, etc. Claude Code plugin installs also enforce this with a `PreToolUse` hook (see "Enforced hook"). |
 | Skill prints a secret as part of "verification" | Skills standardize on status commands (`aws sts get-caller-identity`, `databricks current-user me`) that never echo secrets. |
 | Skill executes a destructive command without confirmation | Skills default to running `terraform plan` before `terraform apply` and to asking for review first. This is default guidance, not a hard block — the customer decides whether to run auto-approve / auto mode, and is responsible for that choice. |
 | Long-lived credentials leak into transcripts | Recommended auth methods are short-lived (SSO, U2M, ADC, OIDC). Tokens expire in minutes-to-hours. |
 | Terraform state contains secrets in plaintext | Skills recommend remote state with KMS/CMEK encryption (S3 + KMS, AzureRM, GCS + CMEK). Local state is gitignored. |
-| Credential file path leaks via `cat`/`echo` | Skills never reference credential/state file paths. Enforcement is left to the customer's agent permission settings (gated approval mode, deny rules, sandbox). |
+| Credential file path leaks via `cat`/`echo` | Skills never reference credential/state file paths. On Claude Code plugin installs, a `PreToolUse` hook blocks reads of credential files (see "Enforced hook"). |
 | Cross-cloud cred contamination | Skills route by cloud (`AWS.md`, `AZURE.md`, `GCP.md`); each cloud's CLI manages its own cred store. |
 
 ## How authentication works
@@ -53,9 +53,22 @@ databricks current-user me      # Databricks
 databricks auth profiles        # Databricks: list profiles, no secret values
 ```
 
-### 2. Enforcement is the customer's choice
+### 2. Enforced hook (Claude Code plugin installs)
 
-The kit ships no hooks. Customers who want a hard block on credential/state reads should use their agent's own controls: gated approval mode, permission deny rules (e.g. Claude Code `permissions.deny` for `Read(~/.aws/**)`), or a sandbox.
+The plugin ships a `PreToolUse` hook (`hooks/hooks.json` → `hooks/block-cred-reads.py`, resolved via `${CLAUDE_PLUGIN_ROOT}`). On every `Bash` and `Read` tool call it blocks (exit 2) any call whose command or file path matches a secret-bearing credential file:
+
+| Pattern | Covers |
+|---|---|
+| `\.databrickscfg` | Databricks CLI profiles and tokens |
+| `\.aws/credentials` | AWS access keys |
+| `\.azure/(msal_token_cache\|accessTokens\|service_principal_entries)` | Azure CLI token caches and SP secrets |
+| `\.config/gcloud/(credentials\.db\|access_tokens\.db\|application_default_credentials\.json\|legacy_credentials)` | gcloud user, ADC and legacy credentials |
+
+**Intentionally not covered:** `~/.aws/config`, `*.tfstate`, `*.tfvars`. They hold no login secrets, and blocking them stopped agents from debugging Terraform state and CLI config (removed in v0.2.4 for that reason). State is protected by the remote-state guidance below instead.
+
+**Verification:** `hooks/test_block_cred_reads.py` runs the hook exactly as Claude Code does (JSON event on stdin) against synthetic paths only. The hook matches the tool-call string and never opens the target file, so no real credentials are read and nothing is mutated. CI runs it as the `hook-test` job.
+
+**Limitations:** it is a string match, so a deliberately obfuscated command can evade it. It only runs under Claude Code; for other agents, and for a stricter block, use the agent's own controls: gated approval mode, permission deny rules (e.g. Claude Code `permissions.deny` for `Read(~/.aws/**)`), or a sandbox.
 
 ## Terraform discipline
 
