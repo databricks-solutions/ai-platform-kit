@@ -65,6 +65,24 @@ class TestBlockCredReads(unittest.TestCase):
         rc = run_hook({"tool_name": "Read", "tool_input": {"file_path": "/Users/x/.azure/msal_token_cache.json"}})
         self.assertEqual(rc, 2, "reading the Azure MSAL token cache must be blocked")
 
+    def test_grep_databrickscfg_blocked(self):
+        rc = run_hook({"tool_name": "Grep", "tool_input": {
+            "pattern": "token", "path": "/Users/x/.databrickscfg", "output_mode": "content"}})
+        self.assertEqual(rc, 2, "Grep on .databrickscfg must be blocked")
+
+    def test_grep_dir_plus_glob_blocked(self):
+        rc = run_hook({"tool_name": "Grep", "tool_input": {
+            "pattern": "aws_secret", "path": "/Users/x/.aws", "glob": "credentials", "output_mode": "content"}})
+        self.assertEqual(rc, 2, "Grep reaching .aws/credentials via path + glob must be blocked")
+
+    def test_grep_repo_allowed(self):
+        rc = run_hook({"tool_name": "Grep", "tool_input": {"pattern": "databricks_mws", "path": "/repo/infra", "glob": "*.tf"}})
+        self.assertEqual(rc, 0, "Grep over normal source files must be allowed")
+
+    def test_grep_tfstate_allowed(self):
+        rc = run_hook({"tool_name": "Grep", "tool_input": {"pattern": "workspace_id", "path": "/repo/infra/terraform.tfstate"}})
+        self.assertEqual(rc, 0, "Grep on *.tfstate must be allowed")
+
     # Not covered on purpose (PR #12 false positives): no login secrets, needed for debugging.
     def test_bash_tfstate_allowed(self):
         rc = run_hook({"tool_name": "Bash", "tool_input": {"command": "jq '.resources | length' infra/terraform.tfstate"}})

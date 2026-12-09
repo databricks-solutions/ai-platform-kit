@@ -1,9 +1,9 @@
 {
-  "description": "Credential-safety gate for ai-platform-kit. On every Bash and Read tool call, blocks reads of secret-bearing credential files (.databrickscfg, .aws/credentials, Azure and gcloud token caches). Terraform state/vars and ~/.aws/config are intentionally not covered. Resolved via ${CLAUDE_PLUGIN_ROOT} so the guardrail is delivered when the kit is installed as a plugin, not just when Claude Code runs from the repo. Rationale: SECURITY.md.",
+  "description": "Credential-safety gate for ai-platform-kit. On every Bash, Read and Grep tool call, blocks reads of secret-bearing credential files (.databrickscfg, .aws/credentials, Azure and gcloud token caches). Terraform state/vars and ~/.aws/config are intentionally not covered. Resolved via ${CLAUDE_PLUGIN_ROOT} so the guardrail is delivered when the kit is installed as a plugin, not just when Claude Code runs from the repo. Rationale: SECURITY.md.",
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Read",
+        "matcher": "Bash|Read|Grep",
         "hooks": [
           {
             "type": "command",

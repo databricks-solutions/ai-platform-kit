@@ -55,7 +55,7 @@ databricks auth profiles        # Databricks: list profiles, no secret values
 
 ### 2. Enforced hook (Claude Code plugin installs)
 
-The plugin ships a `PreToolUse` hook (`hooks/hooks.json` → `hooks/block-cred-reads.py`, resolved via `${CLAUDE_PLUGIN_ROOT}`). On every `Bash` and `Read` tool call it blocks (exit 2) any call whose command or file path matches a secret-bearing credential file:
+The plugin ships a `PreToolUse` hook (`hooks/hooks.json` → `hooks/block-cred-reads.py`, resolved via `${CLAUDE_PLUGIN_ROOT}`). On every `Bash`, `Read` and `Grep` tool call it blocks (exit 2) any call whose command, file path, or Grep search path (alone or joined with its `glob`) matches a secret-bearing credential file:
 
 | Pattern | Covers |
 |---|---|
@@ -68,7 +68,7 @@ The plugin ships a `PreToolUse` hook (`hooks/hooks.json` → `hooks/block-cred-r
 
 **Verification:** `hooks/test_block_cred_reads.py` runs the hook exactly as Claude Code does (JSON event on stdin) against synthetic paths only. The hook matches the tool-call string and never opens the target file, so no real credentials are read and nothing is mutated. CI runs it as the `hook-test` job.
 
-**Limitations:** it is a string match, so a deliberately obfuscated command can evade it. It only runs under Claude Code; for other agents, and for a stricter block, use the agent's own controls: gated approval mode, permission deny rules (e.g. Claude Code `permissions.deny` for `Read(~/.aws/**)`), or a sandbox.
+**Limitations:** it is a string match on the tool call, not on resolved paths, so a deliberately obfuscated command, a symlink, or a credentials file in a non-standard location (e.g. `AWS_SHARED_CREDENTIALS_FILE`) can evade it. Other file tools (e.g. `Glob`, which lists names but not contents) are not checked. It only runs under Claude Code; for other agents, and for a stricter block, use the agent's own controls: gated approval mode, permission deny rules (e.g. Claude Code `permissions.deny` for `Read(~/.aws/**)`), or a sandbox.
 
 ## Terraform discipline
 
