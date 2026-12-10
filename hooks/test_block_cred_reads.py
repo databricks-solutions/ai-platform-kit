@@ -3,8 +3,9 @@
 
 Proves that, in the installed layout (hook resolved next to this file, exactly
 as `${CLAUDE_PLUGIN_ROOT}/hooks/block-cred-reads.py` resolves on a plugin
-install), a credential-file access is blocked (exit 2) while benign access,
-including Terraform state/vars and AWS config debugging, is allowed (exit 0).
+install), credential-file access and raw reads of Terraform state/vars are
+blocked (exit 2), while normal Terraform CLI use, writing tfvars/.gitignore,
+AWS config debugging and other benign access are allowed (exit 0).
 All paths are synthetic fixtures; the hook only inspects the tool-call string
 and never opens the target file. Stdlib only, no third-party deps.
 
@@ -79,18 +80,65 @@ class TestBlockCredReads(unittest.TestCase):
         rc = run_hook({"tool_name": "Grep", "tool_input": {"pattern": "databricks_mws", "path": "/repo/infra", "glob": "*.tf"}})
         self.assertEqual(rc, 0, "Grep over normal source files must be allowed")
 
-    def test_grep_tfstate_allowed(self):
-        rc = run_hook({"tool_name": "Grep", "tool_input": {"pattern": "workspace_id", "path": "/repo/infra/terraform.tfstate"}})
-        self.assertEqual(rc, 0, "Grep on *.tfstate must be allowed")
+    # --- Terraform state/vars: raw reads blocked (they can contain secrets) ---
+    def _bash(self, command: str) -> int:
+        return run_hook({"tool_name": "Bash", "tool_input": {"command": command}})
 
-    # Not covered on purpose (PR #12 false positives): no login secrets, needed for debugging.
-    def test_bash_tfstate_allowed(self):
-        rc = run_hook({"tool_name": "Bash", "tool_input": {"command": "jq '.resources | length' infra/terraform.tfstate"}})
-        self.assertEqual(rc, 0, "inspecting *.tfstate must be allowed")
+    def test_read_tfstate_blocked(self):
+        rc = run_hook({"tool_name": "Read", "tool_input": {"file_path": "/repo/infra/terraform.tfstate"}})
+        self.assertEqual(rc, 2, "Read of *.tfstate must be blocked")
 
-    def test_bash_tfvars_allowed(self):
-        rc = run_hook({"tool_name": "Bash", "tool_input": {"command": "cat prod.tfvars"}})
-        self.assertEqual(rc, 0, "reading *.tfvars must be allowed")
+    def test_read_tfvars_blocked(self):
+        rc = run_hook({"tool_name": "Read", "tool_input": {"file_path": "/repo/infra/prod.tfvars"}})
+        self.assertEqual(rc, 2, "Read of *.tfvars must be blocked")
+
+    def test_grep_tfstate_blocked(self):
+        rc = run_hook({"tool_name": "Grep", "tool_input": {
+            "pattern": "password", "path": "/repo/infra/terraform.tfstate", "output_mode": "content"}})
+        self.assertEqual(rc, 2, "Grep on *.tfstate must be blocked")
+
+    def test_grep_tfvars_glob_blocked(self):
+        rc = run_hook({"tool_name": "Grep", "tool_input": {"pattern": "secret", "path": "/repo", "glob": "*.tfvars"}})
+        self.assertEqual(rc, 2, "Grep over *.tfvars via glob must be blocked")
+
+    def test_bash_raw_state_reads_blocked(self):
+        for cmd in [
+            "cat terraform.tfstate",
+            "jq '.resources | length' infra/terraform.tfstate",
+            "grep password prod.tfvars",
+            "head -50 terraform.tfstate.backup",
+            "python3 -c \"print(open('terraform.tfstate').read())\"",
+            "cp terraform.tfstate /tmp/s.json && cat /tmp/s.json",
+            "echo $(cat prod.tfvars)",
+            "ls infra; cat infra/dev.tfvars",
+            "terraform plan | tee plan.txt; less terraform.tfstate",
+            "wc -l < terraform.tfstate",
+            "cat terraform.tfstate.1700000000.backup",
+            "jq . secrets.tfvars.json",
+            "cat terraform.tfstate.d/dev/terraform.tfstate",
+        ]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._bash(cmd), 2, f"raw read must be blocked: {cmd}")
+
+    # --- Terraform state/vars: normal Terraform work stays allowed ---
+    def test_bash_terraform_usage_allowed(self):
+        for cmd in [
+            "terraform apply -var-file=prod.tfvars",
+            'terraform plan -var-file="env/dev.tfvars" -out tfplan',
+            "TF_LOG=debug terraform plan -var-file=a.tfvars",
+            "terraform state list",
+            "terraform state show databricks_mws_workspaces.this",
+            "ls -la *.tfstate",
+            "rm -f terraform.tfstate.backup",
+            "cat > prod.tfvars <<'EOF'\nregion = \"eu-west-1\"\nEOF",
+            "cat > .gitignore <<EOF\n*.tfstate\n*.tfstate.*\n*.tfvars\nEOF",
+            "echo '*.tfstate' >> .gitignore",
+            "printf 'region = \"us-east-1\"\\n' > dev.tfvars",
+            "test -f prod.tfvars && terraform apply -var-file=prod.tfvars",
+            "cat terraform.tfvars.example",  # templates hold no secrets
+        ]:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._bash(cmd), 0, f"normal Terraform use must be allowed: {cmd}")
 
     def test_aws_configure_set_allowed(self):
         rc = run_hook({"tool_name": "Bash", "tool_input": {

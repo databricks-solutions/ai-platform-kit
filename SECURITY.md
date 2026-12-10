@@ -19,8 +19,8 @@ These are the kit's design goals and the controls that support them. They are be
 | Skill prints a secret as part of "verification" | Skills standardize on status commands (`aws sts get-caller-identity`, `databricks current-user me`) that never echo secrets. |
 | Skill executes a destructive command without confirmation | Skills default to running `terraform plan` before `terraform apply` and to asking for review first. This is default guidance, not a hard block — the customer decides whether to run auto-approve / auto mode, and is responsible for that choice. |
 | Long-lived credentials leak into transcripts | Recommended auth methods are short-lived (SSO, U2M, ADC, OIDC). Tokens expire in minutes-to-hours. |
-| Terraform state contains secrets in plaintext | Skills recommend remote state with KMS/CMEK encryption (S3 + KMS, AzureRM, GCS + CMEK). Local state is gitignored. |
-| Credential file path leaks via `cat`/`echo` | Skills never reference credential/state file paths. On Claude Code plugin installs, a `PreToolUse` hook blocks reads of credential files (see "Enforced hook"). |
+| Terraform state contains secrets in plaintext | Skills recommend remote state with KMS/CMEK encryption (S3 + KMS, AzureRM, GCS + CMEK). Local state is gitignored. The hook blocks raw reads of `*.tfstate` / `*.tfvars` (see "Enforced hook"). |
+| Credential file path leaks via `cat`/`echo` | Skills never reference credential/state file paths. On Claude Code plugin installs, a `PreToolUse` hook blocks reads of credential files and raw reads of Terraform state/vars (see "Enforced hook"). |
 | Cross-cloud cred contamination | Skills route by cloud (`AWS.md`, `AZURE.md`, `GCP.md`); each cloud's CLI manages its own cred store. |
 
 ## How authentication works
@@ -55,7 +55,9 @@ databricks auth profiles        # Databricks: list profiles, no secret values
 
 ### 2. Enforced hook (Claude Code plugin installs)
 
-The plugin ships a `PreToolUse` hook (`hooks/hooks.json` → `hooks/block-cred-reads.py`, resolved via `${CLAUDE_PLUGIN_ROOT}`). On every `Bash`, `Read` and `Grep` tool call it blocks (exit 2) any call whose command, file path, or Grep search path (alone or joined with its `glob`) matches a secret-bearing credential file:
+The plugin ships a `PreToolUse` hook (`hooks/hooks.json` → `hooks/block-cred-reads.py`, resolved via `${CLAUDE_PLUGIN_ROOT}`). It runs on every `Bash`, `Read` and `Grep` tool call (for Grep it checks the search path, alone and joined with its `glob`) and blocks with exit 2.
+
+**Rule 1: credential files. Any mention is blocked.**
 
 | Pattern | Covers |
 |---|---|
@@ -64,11 +66,26 @@ The plugin ships a `PreToolUse` hook (`hooks/hooks.json` → `hooks/block-cred-r
 | `\.azure/(msal_token_cache\|accessTokens\|service_principal_entries)` | Azure CLI token caches and SP secrets |
 | `\.config/gcloud/(credentials\.db\|access_tokens\.db\|application_default_credentials\.json\|legacy_credentials)` | gcloud user, ADC and legacy credentials |
 
-**Intentionally not covered:** `~/.aws/config`, `*.tfstate`, `*.tfvars`. They hold no login secrets, and blocking them stopped agents from debugging Terraform state and CLI config (removed in v0.2.4 for that reason). State is protected by the remote-state guidance below instead.
+**Rule 2: Terraform state and variable files. Raw reads are blocked.** State and tfvars files **can contain secrets** (passwords, keys, service principal secrets, sensitive outputs), so their contents must not reach the agent.
+
+| Pattern | Covers |
+|---|---|
+| `\.tfstate(\.\d+)?(\.backup)?` | `*.tfstate`, `*.tfstate.backup`, `*.tfstate.<n>.backup`, workspace state under `terraform.tfstate.d/` |
+| `\.tfvars(\.json)?` | `*.tfvars`, `*.tfvars.json` |
+
+- **Blocked:** `Read` and `Grep` on these files, and any `Bash` command whose program takes one as input, e.g. `cat`, `head`, `less`, `jq`, `grep`, `python`, `cp`, an input redirect (`< terraform.tfstate`), or a command substitution (`$(cat prod.tfvars)`).
+- **Allowed,** so normal Terraform work isn't broken (the false positives that got the earlier, broader hook removed in v0.2.4):
+  - the terraform CLI (`terraform`, `tofu`, `terragrunt`), e.g. `-var-file=prod.tfvars` or `terraform state list|show` (which masks sensitive values)
+  - metadata and file management (`ls`, `stat`, `test`, `mkdir`, `touch`, `rm`, `mv`, `chmod`)
+  - writing a file: output redirects (`> dev.tfvars`), heredoc bodies, `tee`, and literal `echo`/`printf` arguments (e.g. adding `*.tfstate` to `.gitignore`)
+  - templates whose names don't end in a state/vars extension (e.g. `terraform.tfvars.example`)
+- If a command can't be parsed, the hook fails closed and blocks it.
+
+**Not covered:** `~/.aws/config` (profile names and regions, no keys).
 
 **Verification:** `hooks/test_block_cred_reads.py` runs the hook exactly as Claude Code does (JSON event on stdin) against synthetic paths only. The hook matches the tool-call string and never opens the target file, so no real credentials are read and nothing is mutated. CI runs it as the `hook-test` job.
 
-**Limitations:** it is a string match on the tool call, not on resolved paths, so a deliberately obfuscated command, a symlink, or a credentials file in a non-standard location (e.g. `AWS_SHARED_CREDENTIALS_FILE`) can evade it. Other file tools (e.g. `Glob`, which lists names but not contents) are not checked. It only runs under Claude Code; for other agents, and for a stricter block, use the agent's own controls: gated approval mode, permission deny rules (e.g. Claude Code `permissions.deny` for `Read(~/.aws/**)`), or a sandbox.
+**Limitations:** it is a string match on the tool call, not on resolved paths, so a deliberately obfuscated command, a symlink, or a credentials file in a non-standard location (e.g. `AWS_SHARED_CREDENTIALS_FILE`) can evade it. The terraform CLI is trusted: `terraform show -json` and `terraform output -raw` can print sensitive values, so the skills don't use them for secrets, and remote state with encryption (below) remains the primary state protection. Other file tools (e.g. `Glob`, which lists names but not contents) are not checked. It only runs under Claude Code; for other agents, and for a stricter block, use the agent's own controls: gated approval mode, permission deny rules (e.g. Claude Code `permissions.deny` for `Read(~/.aws/**)`), or a sandbox.
 
 ## Terraform discipline
 
